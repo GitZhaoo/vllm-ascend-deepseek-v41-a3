@@ -1,0 +1,125 @@
+# vllm-ascend-deepseek-v41-a3
+
+**在单台 8×Ascend 910C（A3，16 die）上，用 vLLM Ascend `v0.34.0rc1` 原生部署 DeepSeek-V4.1-Flash-1017-W8A8
+的可复现部署仓库。** 仓库只做部署与**已验证**的优化增量：启动 / 托管 / 诊断脚本、v0.34 补丁序列、
+自研 A3 AscendC 融合算子、外部 KV 池与 prefix router，以及全部实测数据与复现命令。它不是 vLLM /
+vLLM Ascend 的 fork。
+
+![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
+![Stack](https://img.shields.io/badge/vLLM_Ascend-v0.34.0rc1-orange.svg)
+
+## 核心特性
+
+- **原生 rootfs 运行时**：OCI 层解包到宿主目录，Python / CANN / `LD_LIBRARY_PATH` 全部指向镜像内部，与宿主完全隔离；离线或旧 glibc 宿主可切 `DSV41_RUNTIME=docker`。
+- **DP2 × TP8 = EP16**：16 个 die 刚好用满；Model Runner V2、异步调度、`FULL_DECODE_ONLY` + 37 个图桶（含 6N 桶）、1M 上下文；DSpark `K=5` + 自适应验证，每步 `num_reqs × 6` 个 token 全部落在 ACL 图内。
+- **MegaMoE 共享专家融合**：`enable_fused_mc2=3` + `enable_shared_expert_dp=true`，把 384 个 routed experts 的 dispatch/combine 与共享专家合成一条 MoE 路径。
+- **自研 A3 算子**：`HcPre v8`（low-M 纯 AIV，48 核，128B L2 隔离）与 `HcPostAivFast`（分层 2D AIV）联合重编 `libcust_opmaster_rt2.0.so`，可一键回退。
+- **外部 KV 池 + prefix router**：AscendStoreConnector + MemCache（`host_shm`）把 prefix cache 扩到宿主内存；`cost` 策略按“未命中 token + 排队 prefill + KV 饱和”选 rank。
+
+## 实测性能（v0.34.0rc1 + T2 + P1）
+
+单流直连 DP rank `:8022`，温度 0、流式输出，**不含首 token 等待**的 decode 速度；每档 1 warmup + 3 发取中位。
+硬件 8×Ascend 910C（A3，16 die），W8A8、DP2/TP8、EP16，外部 KV 池（13.09 GiB/die 热 KV）、自适应验证、
+`HcPre v8` + `HcPostAivFast`、`GPU_MEM_UTIL=0.93`。
+
+```bash
+for r in 13 52 104 200; do python3 scripts/bench_stream.py --base-url http://127.0.0.1:8022 --prompt-repeat $r --max-tokens 256 --warmup 1 --repeats 3 --spec-k 5; done
+```
+
+| 输入 token | 输出 | 单流 decode（tok/s） | TTFT | 接受率 / tok/step | ms/step |
+|---:|---:|---:|---:|---:|---:|
+| ≈2.0K（repeat 13） | 256 | **169.82** | 179.5 ms | 63.5% / 4.18 | **24.70** |
+| ≈8.2K（repeat 52） | 256 | **167.06** | 203.6 ms | 61.9% / 4.10 | **24.61** |
+| ≈16.4K（repeat 104） | 256 | **161.34** | 211.2 ms | 59.2% / 3.96 | **24.63** |
+| ≈32.9K（repeat 200） | 256 | **148.73** | 236.0 ms | 52.7% / 3.64 | **24.55** |
+
+双前缀并发经 router `:8021` 交替发送 A/B 两个热前缀（输入 **2,058 / 2,018 token**、每请求 256 输出，5 轮取中位，`--strict`）：
+
+```bash
+python3 scripts/bench_dual.py --base-url http://127.0.0.1:8021 \
+  --prompt-repeat 11 --max-tokens 256 --concurrency 2,4,8,16,32,64 --repeats 5 --strict
+```
+
+| 并发 | 整机聚合（tok/s） | 每请求 decode（tok/s） | TTFT 中位 |
+|---:|---:|---:|---:|
+| 2 | **285.9** | **163.9** | 192 ms |
+| 4 | 480.8 | 139.1 | 194 ms |
+| 8 | **850.7** | **127.4** | 349 ms |
+| 16 | **1,489.0** | 111.1 | 345 ms |
+| 32 | **2,643.3** | 97.6 | 383 ms |
+| 64 | 4,215.3 | 79.9 | 468 ms |
+
+相对 v0.34.0rc1 的基线读数（单流 111.2 tok/s、33.3 ms/step；后续优化轮的比较基线 E1 为双前缀 c=16 1115.5、可用 KV 10.26 GiB/die）：
+单流 **+52.7%**、步长 **−26%**、双前缀 **+33.4%**、KV **+27.6%**；每个里程碑改了什么、拿到多少见[性能变更日志](docs/performance-changelog.md)，参数取舍见[架构与运行时](docs/architecture.md)。
+
+## 快速开始
+
+```bash
+# 1) 取代码并生成本机配置（权重路径、监听端口、API key）
+git clone https://github.com/GitZhaoo/vllm-ascend-deepseek-v41-a3.git vllm-ascend-deepseek-v41-a3 && cd vllm-ascend-deepseek-v41-a3
+cp config/dsv41.env.example config/dsv41.local.env && $EDITOR config/dsv41.local.env
+
+# 2) 解包 v0.34.0rc1 rootfs（≈22 GB；按层校验 SHA-256，可续跑）
+bash scripts/setup_rootfs.sh --rootfs "$PWD/rootfs034" --tag v0.34.0rc1-a3
+
+# 3) 应用 v0.34 补丁序列 + 只读预检（verify 应报 6 个 gate 默认值为 1）
+DSV41_ROOTFS="$PWD/rootfs034" bash scripts/apply_patches.sh apply
+DSV41_ROOTFS="$PWD/rootfs034" bash scripts/apply_patches.sh verify
+bash scripts/doctor.sh
+
+# 4) 起服、验收、压测
+bash scripts/serve.sh            # = make serve（v0.34.0rc1 默认值全在脚本里）
+curl --noproxy '*' --fail http://127.0.0.1:8021/health
+python3 tests/smoke_test.py && python3 scripts/bench_stream.py --prompt-repeat 13 --repeats 3
+```
+
+可选增强：DispatchV2 OPP 覆盖层：`bash scripts/build_dispatch_v2_fix.sh`（运行中即可做，约 40s，`serve.sh` 会自动接管
+`state/opp-dispatch-v2-fix/`）。托管与停止：`bash scripts/watchdog.sh start`（生产推荐，= `make watchdog-start`）、
+`STOP=1 bash scripts/serve.sh`（只停本部署 tag 的进程，= `make stop`）。
+
+自研算子是**可选项**（安装前须先停服，`build_hc_post_a3_opt.sh` 会联合编译 `HcPre v8` 与 `HcPostAivFast`）：
+
+```bash
+STOP=1 bash scripts/serve.sh
+bash scripts/build_hc_pre_a3_opt.sh  --install-rootfs "$PWD/rootfs034"   # 自动备份 .orig
+bash scripts/build_hc_post_a3_opt.sh --install-rootfs "$PWD/rootfs034"   # 联合重编 .so
+bash scripts/serve.sh
+# 回退：--revert-hcpost-rootfs（只退 HcPost） / --revert-rootfs（退到原版 T1-C）
+```
+
+HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deployment.md)。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [deployment.md](docs/deployment.md) | 从零到可服务：rootfs、补丁、OPP、自研算子、HDK 兼容、回滚 |
+| [offline-deployment.md](docs/offline-deployment.md) | 离线 / 旧 glibc 宿主的 docker 运行时（含 v0.34 镜像切法） |
+| [architecture.md](docs/architecture.md) | 进程与端口拓扑、请求链路、prefix router、KV 池、显存布局 |
+| [performance-changelog.md](docs/performance-changelog.md) | 每个版本 / 优化改了什么、拿到多少、如何复现 |
+| [patches.md](docs/patches.md) | v0.34 补丁序列、gate 固化、自研 A3 算子与 OPP 覆盖层 |
+| [troubleshooting.md](docs/troubleshooting.md) | 症状 → 原因 → 修复（启动 / 运行 / 显存 / 清理） |
+| [api.md](docs/api.md) | OpenAI 兼容接口、SDK 示例、reasoning 字段、工具调用 |
+
+## 后续优化方向
+
+基于单步内核画像（稳态 `25.6 ms/step`、`1,668` kernels/step、纯 NPU 空闲仅 3%）与 v0.34.0rc1 源码逐点核验，以下 3 项具备明确软件优化空间（**尚未合入上述实测数据**）：
+
+| 优化方向 | 当前开销（P0 实测） | 预期收益 | 实现依据 |
+|---|---:|---:|---|
+| **`HcPre v8 + RmsNorm` 融合** | `HcPre` 1.519 ms + `RmsNorm` 0.695 ms（86 处紧邻） | **−0.45 ~ −0.80 ms/step** | `model.py` 每层 attn/ffn 入口均紧邻调用；可在 `HcPre v8` 的 AIV 核尾直接对输出 `y` 做 RMSNorm，省去 86 次核启动与 GM 往返 |
+| **非 Indexer 层 INT8 `sp_all_gather`** | `hcom_allGather` 1.671 ms（107×）+ 重复动态量化 | **−0.50 ~ −0.80 ms/step** | 43 层中有 35 层仅 `wq_a`/`wkv` 消费输入（共享 W8A8 量化）；将 `npu_rms_norm_dynamic_quant` 前移至 `sp_all_gather` 之前，数学等价且通信量近减半（8 个 index source 层保持 BF16） |
+| **DSpark 5 步 Markov 分片采样** | 5 步串行全词表 `allGather` + `ArgMax`/`Copy`/`MaskedFill` | **−0.60 ~ −1.00 ms/step** | 借助上游预留的 `sample_sequential` / `compute_draft_logits_local` 钩子，在 TP8 本地分片 logits 上完成 `logits + markov_bias` 与局部 Top-1/Top-K，再用极小标量 `allGather` 替代 5 次全词表通信 |
+
+> **未列入方向**：`MegaMoE`（10.94 ms，42.8%）属上游黑盒算子，部署层无旋钮；显存利用率 `0.93` 峰值仅余 `1.82 GiB/die`，不宜继续上调。
+
+## 许可证与致谢
+
+本仓库以 **Apache-2.0** 发布。补丁修改的文件来自 [vLLM](https://github.com/vllm-project/vllm) 与 [vLLM Ascend](https://github.com/vllm-project/vllm-ascend)
+（均为 Apache-2.0）；`scripts/patches/vllm-ascend-v0.34/hc_pre_a3/` 与 `hc_post_a3/` 下的 AscendC 头文件由本项目编写、同样以 Apache-2.0 发布。
+模型权重由 Eco-Tech 单独发布（模型卡片声明 MIT），本仓库不分发权重；完整声明见 [`NOTICE`](NOTICE)。
+
+特别致谢以下社区开源项目在 Ascend 平台部署与优化上的参考与启发：
+
+- [CJYLZS/vllm-ascend-deepseek-v41-a2](https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2)
+- [deepseek-v4.1-flash (chiro2001/deepseek-v4.1-flash-ascend910B)](https://github.com/chiro2001/deepseek-v4.1-flash-ascend910B)

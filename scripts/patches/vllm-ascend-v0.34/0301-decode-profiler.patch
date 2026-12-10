@@ -1,0 +1,137 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index 10a12b411..82709d83a 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -58,6 +58,36 @@ from vllm_ascend.utils import (
+     npu_stream_switch,
+     oproj_tp_enable,
+ )
++
++
++# --- optional per-stream core budget (env-gated, default off) ----------------
++# A3 low-latency recipe: the main stream is cube-dense (wq_a/wq_b matmuls) while
++# the overlap stream is vector-dense (quantize / kv_norm / RoPE / SWA write), so
++# the vector-core budget can be partitioned between them. Defaults (0) keep the
++# upstream behaviour untouched.
++import os as _os
++
++
++_LIMIT_CORE_MAIN_AIV = int(_os.environ.get("VLLM_ASCEND_V41_LIMIT_CORE_MAIN_AIV", "0") or 0)
++_LIMIT_CORE_AUX_AIV = int(_os.environ.get("VLLM_ASCEND_V41_LIMIT_CORE_AUX_AIV", "0") or 0)
++_LIMIT_CORE_AIC = int(_os.environ.get("VLLM_ASCEND_V41_LIMIT_CORE_AIC", "0") or 0)
++
++
++@contextmanager
++def _limit_core(aiv: int, stream=None):
++    """Restrict the cube/vector core budget of a stream for enclosed ops."""
++    if aiv <= 0:
++        yield
++        return
++    try:
++        from torch.npu.npugraph_ex.scope import limit_core_num
++    except Exception:  # pragma: no cover - older torch_npu
++        yield
++        return
++    aic = _LIMIT_CORE_AIC if _LIMIT_CORE_AIC > 0 else 24
++    with limit_core_num(aic, aiv, stream):
++        yield
++
+ from vllm_ascend.worker.device_metadata import (
+     DeviceMetadataStage,
+     DeviceMetadataTask,
+@@ -517,7 +547,8 @@ class AscendDSAV41Impl:
+         weights_start = main_stream.record_event()
+         with npu_stream_switch(aux_stream, enabled=True):
+             aux_stream.wait_event(weights_start)
+-            weights = indexer.project_weights(hidden_states)
++            with _limit_core(_LIMIT_CORE_AUX_AIV, aux_stream):
++                weights = indexer.project_weights(hidden_states)
+             weights_done = aux_stream.record_event()
+         indexer.apply_query_rope(query, cos, sin)
+         main_stream.wait_event(weights_done)
+diff --git a/vllm_ascend/lora/punica_npu.py b/vllm_ascend/lora/punica_npu.py
+old mode 100755
+new mode 100644
+diff --git a/vllm_ascend/lora/utils.py b/vllm_ascend/lora/utils.py
+old mode 100755
+new mode 100644
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index a5695db32..aead6a6fd 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -160,6 +160,64 @@ if TYPE_CHECKING:
+     from vllm.v1.worker.utils import AttentionGroup
+ 
+ 
++
++# --- optional decode-step profiler (env-gated, off by default) ---------------
++# Arm it *after* the engine is serving (no restart needed):
++#   rm -rf /tmp/dsv41-prof && mkdir -p /tmp/dsv41-prof && touch /tmp/dsv41-prof/trigger
++# then run a benchmark; the trigger disappears and each rank exports its trace.
++# Parse with scripts/tests/summarize_kernels.py <dir>.
++import os as _os
++
++_PROFILE_STEPS = int(_os.environ.get("DSV41_PROFILE_STEPS", "15") or 15)
++_PROFILE_DIR = _os.environ.get("DSV41_PROFILE_DIR", "") or "/tmp/dsv41-prof"
++
++
++def _maybe_profile_step(runner):
++    """Start / stop a torch_npu profiler span around decode steps."""
++    path = getattr(runner, "_dsv41_prof", None)
++    trigger = _os.path.join(_PROFILE_DIR, "trigger")
++    if path is None:
++        if not _os.path.exists(trigger):
++            return
++        try:
++            _os.remove(trigger)
++        except OSError:
++            pass
++        try:
++            from torch_npu.profiler import (
++                ExportType,
++                ProfilerActivity,
++                _ExperimentalConfig,
++                profile,
++                tensorboard_trace_handler,
++            )
++
++            rank = getattr(runner, "tp_rank", 0)
++            prof = profile(
++                activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
++                experimental_config=_ExperimentalConfig(export_type=[ExportType.Text]),
++                on_trace_ready=tensorboard_trace_handler(f"{_PROFILE_DIR}/rank{rank}"),
++            )
++            prof.start()
++            runner._dsv41_prof = prof
++            runner._dsv41_prof_seen = 0
++            runner._dsv41_prof_rank = rank
++            print(f"[dsv41-prof] started on rank{rank}", flush=True)
++        except Exception as exc:  # pragma: no cover - diagnostics only
++            print(f"[dsv41-prof] start failed: {exc}", flush=True)
++            runner._dsv41_prof = None
++        return
++
++    runner._dsv41_prof_seen = getattr(runner, "_dsv41_prof_seen", 0) + 1
++    if runner._dsv41_prof_seen < _PROFILE_STEPS:
++        return
++    try:
++        path.stop()
++        print(f"[dsv41-prof] stopped rank{runner._dsv41_prof_rank}", flush=True)
++    except Exception as exc:  # pragma: no cover
++        print(f"[dsv41-prof] stop failed: {exc}", flush=True)
++    runner._dsv41_prof = None
++
+ class NPUModelRunner(GPUModelRunner):
+     """Model runner for Ascend NPUs."""
+ 
+@@ -795,6 +853,10 @@ class NPUModelRunner(GPUModelRunner):
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+     ):
++        # DSV41 profiling hook (no-op unless DSV41_PROFILE_STEPS is set).
++        if not dummy_run and not is_profile:
++            _maybe_profile_step(self)
++
+         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
+             mirror.begin_execution(not dummy_run and not is_profile)
+ 

@@ -1,0 +1,32 @@
+# Outputs and local state
+logs/
+state/
+*.log
+nohup.out
+models/
+rootfs/
+*.layers/
+*.tar
+*.tar.gz
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Machine-specific configuration (keep the .example files)
+config/dsv41.env
+config/dsv41.local.env
+
+# Large local artifacts (keep reproducible inputs/scripts only)
+export_only_prof_dir/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+.tmp
+third_party/
+rootfs034/
+rootfs034.layers/
+runtime/
+static_kernel_compile_outputs/

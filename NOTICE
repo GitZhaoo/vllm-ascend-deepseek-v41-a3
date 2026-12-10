@@ -1,0 +1,32 @@
+vllm-ascend-deepseek-v41-a3
+Copyright 2026 The vllm-ascend-deepseek-v41-a3 contributors
+
+This product includes software developed by the vLLM project
+(https://github.com/vllm-project/vllm) and the vLLM Ascend project
+(https://github.com/vllm-project/vllm-ascend), both licensed under the
+Apache License, Version 2.0.
+
+The files under scripts/patches/vllm-ascend-v0.34/ are patches against
+vLLM Ascend v0.34.0rc1 (f76408c); the file under scripts/patches/vllm-0.34.0/
+is a patch against vLLM 0.34.0. They were originally derived from a public
+DeepSeek-V4.1 reference deployment repository and have been reworked and
+validated in this deployment. All patched source files remain subject to the
+upstream Apache-2.0 license.
+
+The AscendC kernel headers under
+scripts/patches/vllm-ascend-v0.34/hc_pre_a3/ (HcPre v8) and
+scripts/patches/vllm-ascend-v0.34/hc_post_a3/ (HcPostAivFast) were written for
+this project and are released under Apache-2.0, together with the build
+scripts that install them.
+
+DeepSeek-V4.1-Flash-1017-w8a8 model weights are published separately by
+Eco-Tech on ModelScope. The model card declares the MIT License. This
+repository does not distribute model weights.
+
+The Ascend container image referenced by scripts/setup_rootfs.sh is provided by
+its publisher and is downloaded by the user at run time; it is not part of this
+repository.
+
+Third-party components (CAMN, the CAMN 9.2 HCCL compatibility libraries, the
+AscendStoreConnector / MemCache KV-pool stack, and the Python packages listed in
+requirements.txt) retain their own licences and copyright notices.

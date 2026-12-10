@@ -1,0 +1,16 @@
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -922,7 +922,12 @@
+         if fallback_for_swiglu_limits:
+             self.enable_fused_mc2 = 0
+             logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
+-        if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
++        allow_megamoe_shared_overlap = (
++            self._megamoe_supported
++            and not self.megamoe_shared_expert_fusion
++            and self.enable_shared_expert_dp
++        )
++        if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert and not allow_megamoe_shared_overlap:
+             self.multistream_overlap_shared_expert = False
+             logger.warning_once(
+                 "enable_fused_mc2 and multistream_overlap_shared_expert "
