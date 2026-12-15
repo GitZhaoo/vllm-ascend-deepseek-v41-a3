@@ -3,6 +3,23 @@
 All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.1] — 2026-12-14
+
+### Fixed
+
+- **A3 cross-stream AIV deadlock**: with `DSV41_FUSED_MC2=3`, enabling `multistream_engram_overlap` made
+  Layer 0 `MegaMoe` (48/48 AIV cores + `SyncAll<true>()`) run concurrently with the TP=8 HCCL AIV
+  `AllGather` that `_engram_prepare_stream` submits for Layer 1 / Layer 14, so the two streams
+  starved each other's AIV cores on DP1 and deadlocked (three production hangs on 2026-12-13 and
+  2026-12-14, each ended by the AI Core FFTS+ watchdog). `scripts/serve.sh` now ships
+  `DSV41_ENGRAM_OVERLAP=0` by default — matching upstream `ascend_config.py` on A3 — while every
+  T1-C / T2 / P1 optimization stays on. Cost: ~0.1-0.2 ms/step.
+
+### Added
+
+- [`docs/ops-incidents-2026-12-14.md`](docs/ops-incidents-2026-12-14.md): instruction-level evidence
+  (device dumps, AIV/AIC PC, HCCL group split) and the root-cause analysis behind the fix.
+
 ## [1.0.0] — 2026-12-10
 
 Open-source, **v0.34.0rc1-only** release. Every number in this repository was measured on

@@ -230,7 +230,7 @@ DSV41_PROBE=1 bash scripts/serve.sh # 真正 import torch_npu / vllm_ascend，�
 | `DSV41_MULTISTREAM_SHARED_EXPERT` | `0` | 与 `fused_mc2` 互斥，须为 0 |
 | `DSV41_FLASHCOMM1` | `1` | FlashComm1（TP8 上做 SP MoE） |
 | `DSV41_WEIGHT_NZ_MODE` | `2` | `wo_a` 也走 NZ（依赖 `0401`） |
-| `DSV41_ENGRAM_OVERLAP` | `1` | Engram 查表与前向多流重叠 |
+| `DSV41_ENGRAM_OVERLAP` | `0` | Engram 查表改为同步（2026-12-14 起），规避与满核 `MegaMoe` 的跨流 AIV 死锁（[事故分析](ops-incidents-2026-12-14.md)） |
 | `DSV41_DISABLE_COMPILE_CACHE` | `1` | 不复用磁盘 AOT 缓存（`dspark_head` 新编译仅 ≈1.4 s） |
 | `VLLM_ASCEND_V41_{ENGRAM_WKV_TP,QNORM_FUSE,TRITON_SLOT_MAPPING,A3_ASYNC_METADATA}` | `1` | 0402/0403/0404 的运行时 gate |
 | `DSV41_HCCL_BUFFSIZE` / `_OP_EXPANSION_MODE` | `512` / `AIV` | 通信缓冲 / 集合通信展开下沉到 Vector Core |

@@ -126,7 +126,11 @@ export DSV41_HCCL_LIB_DIR
 : "${DSV41_FUSED_MC2:=3}"                        # "" | 1 | 2 | 3 (MegaMoE)
 : "${DSV41_SHARED_EXPERT_DP:=true}"                 # "" | true | false
 : "${DSV41_WEIGHT_NZ_MODE:=2}"                   # "" | 0 | 1 | 2  (A3 wo_a NZ layout)
-: "${DSV41_ENGRAM_OVERLAP:=1}"                   # "" | 0 | 1 (multistream_engram_overlap)
+# Keep Engram synchronous on A3 (matches upstream ascend_config.py A3 default):
+# multistream_engram_overlap=true runs TP=8 HCCL AIV AllGather on _engram_prepare_stream
+# concurrently with Layer 0 MegaMoe (blockDim=24 -> 48/48 AIV cores + SyncAll<true>()),
+# causing a cross-stream AIV core-starvation AB-BA deadlock (see docs/ops-incidents-2026-12-14.md).
+: "${DSV41_ENGRAM_OVERLAP:=0}"                   # "" | 0 | 1 (multistream_engram_overlap)
 : "${DSV41_QUANT_ALLREDUCE:=}"                  # "" | 0 | 1 (quantized all-reduce)
 : "${DSV41_ASYNC_SCHEDULING:=0}"                # --async-scheduling
 : "${DSV41_NO_SWA_BOUNDED_REPLAY:=1}"           # --no-swa-bounded-replay

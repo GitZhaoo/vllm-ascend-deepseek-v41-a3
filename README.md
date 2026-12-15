@@ -5,6 +5,8 @@
 自研 A3 AscendC 融合算子、外部 KV 池与 prefix router，以及全部实测数据与复现命令。它不是 vLLM /
 vLLM Ascend 的 fork。
 
+> **2026-12-14 稳定性修复（关闭 A3 多流 Engram 重叠）**：在保留 `DSV41_FUSED_MC2=3` 及 T1-C/T2/P1 全部优化的前提下，把 `DSV41_ENGRAM_OVERLAP` 默认值由 `1` 改为 `0`（对齐上游 `ascend_config.py` 在 A3 上的默认策略），消除 Layer 0 满核 `MegaMoE`（48/48 AIV + `SyncAll<true>()`）与 `_engram_prepare_stream` 上 TP=8 HCCL AIV `AllGather` 并发导致的跨流 AIV 核资源 AB-BA 死锁；完整定位与设备转储证据见 [2026-12-14 事故分析](docs/ops-incidents-2026-12-14.md)。
+
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
 ![Stack](https://img.shields.io/badge/vLLM_Ascend-v0.34.0rc1-orange.svg)
 
