@@ -21,6 +21,7 @@
 |---|---|
 | `config/dsv41.local.env` | **端口 / API key / 拓扑 / 批次**（与 1017 共用，未改动） |
 | `config/dsv41-1214.env` | 本模型的：权重路径、served name、量化方式、容量、KV 池开关、环境补丁、HCCL 模式 |
+| `config/dsv41-1214.env` 尾部 | 2026-12-16 生产开关：`VLLM_ASCEND_V41_WARM_PREFILL_GRAPH=128` 与 `VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER=1`（终态实测即带这两项） |
 | `scripts/serve_1214.sh` | 显式入口：导出 `config/dsv41-1214.env` → `exec scripts/serve.sh`（`serve.sh` 默认已加载同一份配置） |
 | `scripts/serve_1017.sh` | 回滚入口：导出 1017 模型级覆盖并关闭 1214 默认 env 文件 → `exec scripts/serve.sh` |
 | `scripts/serve.sh` | 既有 v0.34.0rc1 启动栈（T1-C / T2 / P1 默认值 + 全量参数组装） |
@@ -108,7 +109,8 @@ curl --noproxy '*' http://127.0.0.1:8021/health
 
 # 冒烟 / 压测
 python3 tests/smoke_test.py --model DeepSeek-V4.1-Flash-1214 --api-key "$DSV41_API_KEY"
-python3 scripts/bench_2k.py --concurrency 1,8
+python3 scripts/bench_stream.py --base-url http://127.0.0.1:8022 --prompt-repeat 13 --max-tokens 256 --warmup 1 --repeats 3 --spec-k 5
+python3 scripts/bench_dual.py --base-url http://127.0.0.1:8021 --prompt-repeat 11 --max-tokens 256 --concurrency 2,8 --repeats 5 --strict
 ```
 
 验收判定：

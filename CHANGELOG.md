@@ -12,9 +12,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   HCCL 模式）；`scripts/common.sh` 默认值、`config/dsv41.env.example`、
   `config/dsv41.docker.env.example`、`tests/smoke_test.py` 与文档默认模型同步切到 1214。
   1017-W8A8 保留为回滚基线，新增 `scripts/serve_1017.sh`（导出 1017 模型级覆盖并关闭
-  1214 默认 env 文件）。
-- **README 实测性能改为 1214-W8A8 读数**：单流 `169.33 / 161.14 / 145.06 / 148.33 tok/s`；
-  双前缀 `c=2..64 = 269.2 / 448.2 / 818.3 / 1,377.3 / 2,471.3 / 4,143.0 tok/s`。
+  1214 默认 env 文件）。默认配置带 `VLLM_ASCEND_V41_WARM_PREFILL_GRAPH=128` 与
+  `VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER=1`。
+- **README 实测性能改为 1214-W8A8 终态读数**（2026-12-16，EXP-1a/1b + F1）：单流 `166.95 / 159.53 / 154.36 / 148.96 tok/s`；
+  双前缀 `c=2..64 = 294.6 / 502.6 / 920.1 / 1,578.8 / 2,722.9 / 4,340.4 tok/s`（并附 12-15 基线对比）。
 
 ## [1.1.0] — 2026-12-15
 
