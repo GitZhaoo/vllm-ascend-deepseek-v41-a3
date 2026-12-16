@@ -1,13 +1,13 @@
 # vllm-ascend-deepseek-v41-a3
 
 **在单台 8×Ascend 910C（A3，16 die）上，用 vLLM Ascend `v0.34.0rc1` 原生部署 DeepSeek-V4.1-Flash-1214-W8A8
-（2026-12-15 起默认；1017-W8A8 保留为回滚基线）的可复现部署仓库。** 仓库只做部署与**已验证**的优化增量：启动 / 托管 / 诊断脚本、v0.34 补丁序列、
-自研 A3 AscendC 融合算子、外部 KV 池与 prefix router，以及全部实测数据与复现命令。它不是 vLLM /
-vLLM Ascend 的 fork。
+（2026-12-15 起默认；1017-W8A8 保留为回滚基线）的可复现部署仓库。** 仓库只做部署与**已验证**的优化增量：
+启动 / 托管 / 诊断脚本、v0.34 补丁序列、自研 A3 AscendC 融合算子、外部 KV 池与 prefix router，
+以及全部实测数据与复现命令。它不是 vLLM / vLLM Ascend 的 fork。
 
 > **2026-12-14 稳定性修复（关闭 A3 多流 Engram 重叠）**：在保留 `DSV41_FUSED_MC2=3` 及 T1-C/T2/P1 全部优化的前提下，把 `DSV41_ENGRAM_OVERLAP` 默认值由 `1` 改为 `0`（对齐上游 `ascend_config.py` 在 A3 上的默认策略），消除 Layer 0 满核 `MegaMoE`（48/48 AIV + `SyncAll<true>()`）与 `_engram_prepare_stream` 上 TP=8 HCCL AIV `AllGather` 并发导致的跨流 AIV 核资源 AB-BA 死锁；完整定位与设备转储证据见 [2026-12-14 事故分析](docs/ops-incidents-2026-12-14.md)。
 
-> **2026-12-15 起 1214-W8A8 为默认部署**：`scripts/serve.sh` 自动加载 `config/dsv41-1214.env`（权重 = ModelScope W8A8-Ascend 量化包，727 GiB；服务对外名 `DeepSeek-V4.1-Flash-1214`），与 1017 共用同一套端口 / API key / KV 池配置。回滚 1017 用 `scripts/serve_1017.sh`（不改文件）；完整方案见 [1214 部署方案](docs/deploy-1214.md)。
+> **2026-12-15 起默认部署 1214-W8A8**：`scripts/serve.sh` 自动加载 `config/dsv41-1214.env`（权重、served name、容量、KV 池与环境补丁）；回滚 1017 用 `scripts/serve_1017.sh`，不改文件。详见[1214 部署方案](docs/deploy-1214.md)。
 
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
 ![Stack](https://img.shields.io/badge/vLLM_Ascend-v0.34.0rc1-orange.svg)
@@ -20,10 +20,10 @@ vLLM Ascend 的 fork。
 - **自研 A3 算子**：`HcPre v8`（low-M 纯 AIV，48 核，128B L2 隔离）与 `HcPostAivFast`（分层 2D AIV）联合重编 `libcust_opmaster_rt2.0.so`，可一键回退。
 - **外部 KV 池 + prefix router**：AscendStoreConnector + MemCache（`host_shm`）把 prefix cache 扩到宿主内存；`cost` 策略按“未命中 token + 排队 prefill + KV 饱和”选 rank。
 
-## 实测性能（1214-W8A8 默认部署，v0.34.0rc1 + T2 + P1）
+## 实测性能（v0.34.0rc1 + T2 + P1，默认部署 1214-W8A8）
 
-下表是默认部署 `DeepSeek-V4.1-Flash-1214`（ModelScope W8A8-Ascend 量化包，139 safetensors / 727.2 GiB）的实测读数。
-单流直连 DP rank `:8022`，温度 0、流式输出，**不含首 token 等待**的 decode 速度；每档 1 warmup + 3 发取中位。
+下表为默认部署 `DeepSeek-V4.1-Flash-1214`（W8A8-Ascend 量化包，139 个 safetensors / 727.2 GiB）的读数；
+温度 0、流式输出，**不含首 token 等待**的 decode 速度；每档 1 warmup + 3 发取中位。
 硬件 8×Ascend 910C（A3，16 die），W8A8、DP2/TP8、EP16，外部 KV 池（13.09 GiB/die 热 KV）、自适应验证、
 `HcPre v8` + `HcPostAivFast`、`GPU_MEM_UTIL=0.93`。
 
@@ -74,7 +74,6 @@ bash scripts/doctor.sh
 
 # 4) 起服、验收、压测
 bash scripts/serve.sh            # = make serve；默认部署 1214-W8A8（自动加载 config/dsv41-1214.env）
-# 回滚 1017 基线：bash scripts/serve_1017.sh（不改任何文件）
 curl --noproxy '*' --fail http://127.0.0.1:8021/health
 python3 tests/smoke_test.py && python3 scripts/bench_stream.py --prompt-repeat 13 --repeats 3
 ```
@@ -93,23 +92,8 @@ bash scripts/serve.sh
 # 回退：--revert-hcpost-rootfs（只退 HcPost） / --revert-rootfs（退到原版 T1-C）
 ```
 
-HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deployment.md)。
-
-## 1214-W8A8 默认部署
-
-`scripts/serve.sh` 默认加载 `config/dsv41-1214.env`，在**同一套**端口 / API key / KV 池配置上部署 `DeepSeek-V4.1-Flash-1214`（ModelScope 的 W8A8-Ascend 量化包，`DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend`）。显式入口 `scripts/serve_1214.sh` 等价；与 1017 共用 16 个 die 与端口族，同一台机上只能跑一个实例：
-
-```bash
-setsid nohup bash -c "bash scripts/serve_1214.sh" > logs/boot-1214w8a8.out 2>&1 < /dev/null &
-STATUS=1 bash scripts/serve_1214.sh
-curl --noproxy '*' http://127.0.0.1:8021/health
-
-# 回滚到 1017-W8A8 基线（同一套端口 / key / KV 池，不需要改文件）
-STOP=1 bash scripts/serve_1214.sh
-bash scripts/serve_1017.sh
-```
-
-模型参数、`libatb.so` / `libascend_hal.so` 环境补丁、HCCL 展开模式（默认 AIV，旧 HDK 命令行覆盖 HOST）与切换步骤见 [1214 部署方案](docs/deploy-1214.md)。
+HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deployment.md)；1214 默认部署的模型级配置、
+`libatb.so` / `libascend_hal.so` 环境补丁与 HCCL 展开模式见 [1214 部署方案](docs/deploy-1214.md)。
 
 ## 文档
 
