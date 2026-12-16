@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash-1017-w8a8 server
+# serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash-1214-W8A8-Ascend server
 #
 # Single entrypoint for the vLLM Ascend v0.34.0rc1 stack:
 #   * vLLM Ascend v0.34.0rc1 (DSV41_RUNTIME=native rootfs034, or =docker container)
@@ -48,6 +48,21 @@ if [ -z "${DSV41_HCCL_LIB_DIR:-}" ] && [ -d "$PROJ_ROOT/third_party/hccl-9.2-lib
   DSV41_HCCL_LIB_DIR="$PROJ_ROOT/third_party/hccl-9.2-libs"
 fi
 export DSV41_HCCL_LIB_DIR
+
+# ---- default model deployment: DeepSeek-V4.1-Flash-1214 (W8A8) -------------
+# 1214-W8A8 is the default deployment of this repo. Its model-level env file
+# carries the weight path, served name, quantization, capacity, KV-pool switch,
+# env patches (libatb.so / libascend_hal.so) and HCCL expansion mode. Override
+# DSV41_MODEL_ENV to another file (or /dev/null) before starting serve.sh to use a
+# different model configuration; scripts/serve_1017.sh does that for the
+# 1017-W8A8 rollback.
+: "${DSV41_MODEL_ENV:=$PROJ_ROOT/config/dsv41-1214.env}"
+if [ -f "$DSV41_MODEL_ENV" ]; then
+  set -a
+  # shellcheck source=config/dsv41-1214.env
+  . "$DSV41_MODEL_ENV"
+  set +a
+fi
 
 # shellcheck source=common.sh
 . "$SELF_DIR/common.sh"
@@ -292,7 +307,7 @@ if [ -z "$CANN" ] || [ ! -d "$CANN" ]; then
 fi
 if [ ! -f "$DSV41_MODEL/config.json" ]; then
   echo "[serve] ❌ 找不到模型: $DSV41_MODEL/config.json" >&2
-  echo "[serve]    设置 DSV41_MODEL 指向 DeepSeek-V4.1-Flash-1017-w8a8 权重目录" >&2
+  echo "[serve]    设置 DSV41_MODEL 指向 DeepSeek-V4.1-Flash-1214-W8A8-Ascend 权重目录" >&2
   exit 1
 fi
 

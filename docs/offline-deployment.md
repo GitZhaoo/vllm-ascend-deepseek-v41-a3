@@ -70,7 +70,7 @@ container.sh up/exec/shell/down                    └─ prefix_router.py
 | 内存 | 1020 GiB |
 | Docker | 29.3.1，overlay2，cgroup v1，Docker Root `/var/lib/docker`（`/` 剩余约 94 GB） |
 | 镜像 | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`，≈22 GB（16 层 / 8.43 GB 压缩）；容器内 vllm-ascend 提交 `f76408c`（与补丁基线一致） |
-| 权重 | `/data/DeepSeek-V4.1-Flash-1017-w8a8`（本地 XFS，`/data` 剩余约 912 GB），142 个 shard |
+| 权重 | `/data/DeepSeek-V4.1-Flash-1214-W8A8-Ascend`（本地 XFS，`/data` 剩余约 912 GB），139 个 shard |
 | 宿主工具 | git / patch / curl / ss 均存在 |
 | 镜像内工具 | python3(=3.12.13) / bash / ps / netstat / curl / patch / git / awk / find / sort 存在；**没有 `ss`**（脚本会退回 `netstat`） |
 
@@ -104,7 +104,7 @@ vi config/dsv41.local.env
 |---:|---:|---:|
 | `DSV41_RUNTIME` | `docker` | 切换到容器运行时 |
 | `DSV41_IMAGE` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` | 必须与 `docker images` 中一致 |
-| `DSV41_MODEL` | `/data/DeepSeek-V4.1-Flash-1017-w8a8` | 以相同路径挂入容器（只读） |
+| `DSV41_MODEL` | `/data/DeepSeek-V4.1-Flash-1214-W8A8-Ascend` | 以相同路径挂入容器（只读） |
 | `DSV41_API_KEY` | 需要你填 | 非空即启用 Bearer 鉴权 |
 | `DSV41_STATE_DIR` | `/data/dsv41` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
 | `DSV41_RESULTS` / `DSV41_LOG_DIR` | `/data/dsv41/logs` | 服务 / router / watchdog 日志 |
@@ -169,7 +169,7 @@ bash scripts/doctor.sh
 
 docker 运行时会检查：docker daemon、镜像、容器、容器内 Python/CANN/源码/`vllm_ascend_C*.so`、
 驱动库与 `npu-smi` 是否可见、模型是否可见、宿主与容器 glibc（仅供记录）、补丁与 6 个 gate、
-权重 142 个 shard、API key、端口、磁盘。不应有 ❌。
+权重 139 个 shard、API key、端口、磁盘。不应有 ❌。
 
 ---
 
@@ -208,7 +208,7 @@ bash scripts/serve.sh run
 | 阶段 | 典型耗时 | 日志标志 |
 |---:|---:|---:|
 | Python / CANN 初始化 | 数秒 | `Available plugins for group vllm.platform_plugins` |
-| 权重加载（142 shard） | ≈4–5 min | `Loading safetensors checkpoint shards` |
+| 权重加载（139 shard） | ≈4–5 min | `Loading safetensors checkpoint shards` |
 | 引擎初始化 / KV cache / warmup | ≈70 s | `init engine (profile, create kv cache, warmup model) took …` |
 | ACL graph 捕获 | 数十秒 | `ACL graph replay is active for the V2 target model` |
 | 就绪 | — | `Application startup complete.` |
@@ -244,7 +244,7 @@ python3 - <<'PY'
 import json, os, urllib.request
 base = "http://127.0.0.1:8021"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-body = {"model": "DeepSeek-V4.1-Flash-1017",
+body = {"model": "DeepSeek-V4.1-Flash-1214",
         "messages": [{"role": "system", "content": "请阅读以下内容。" * 400},
                      {"role": "user", "content": "用一句话回答：1+1 等于几？"}],
         "max_tokens": 64, "temperature": 0}
@@ -372,7 +372,7 @@ bash scripts/container.sh status
 | `serve.sh` 报 `容器 dsv41 未运行` | 容器停了 | `bash scripts/container.sh up` |
 | 改了挂载没生效 | 容器参数创建时固化 | `bash scripts/container.sh recreate` |
 | watchdog 反复重启 | 服务确定性启动失败 | `watchdog.sh stop` 后 `serve.sh run` 看完整错误 |
-| 请求 401 / 404 | 缺 Bearer / `model` 名不一致 | 带 `Authorization`；`model` 必须是 `DeepSeek-V4.1-Flash-1017` |
+| 请求 401 / 404 | 缺 Bearer / `model` 名不一致 | 带 `Authorization`；`model` 必须是 `DeepSeek-V4.1-Flash-1214` |
 | Ctrl-C 没停掉 `serve.sh run` | 非交互 TTY 下 docker exec 不转发信号 | 交互终端里运行（自动 `-it`），或另开终端 `STOP=1 bash scripts/serve.sh` |
 
 更多通用问题见 [`troubleshooting.md`](troubleshooting.md)（含 docker 运行时专节 4b）。
@@ -388,7 +388,7 @@ bash scripts/container.sh status
 - [ ] **Gate 1**：`make probe` → `npu_count 16`
 - [ ] `apply_patches.sh verify` 显示 6 个 gate 默认值均为 1；`doctor.sh` 无 ❌
 - [ ] 旧模型已由你手动停止，HBM 已释放，端口空闲
-- [ ] **Gate 2**：`/health` = 200，`/v1/models` 列出 `DeepSeek-V4.1-Flash-1017`
+- [ ] **Gate 2**：`/health` = 200，`/v1/models` 列出 `DeepSeek-V4.1-Flash-1214`
 - [ ] **Gate 3**：`tests/smoke_test.py` PASS；`usage.prompt_tokens_details.cached_tokens` 在重复前缀上 > 0
 - [ ] watchdog / systemd 已启用，重启宿主演练通过
 - [ ] 服务只监听内网；防火墙（当前 firewalld 未运行）按需放行 8021

@@ -17,7 +17,7 @@
 | 架构 | aarch64 | `unane -m` |
 | NPU | 8×910C（16 die），驱动可用 | `npu-smi info` |
 | 权限 | root（或可访问 NPU 设备与 rootfs 目录） | `id -u` |
-| 磁盘 | 权重 ≈728 GB；rootfs ≈22 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
+| 磁盘 | 权重 ≈727 GB；rootfs ≈22 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
 | 端口 | 8021 / 8020 / 8022 / 8023 + 5557 / 5558 + 5100 / 6100 / 8100 未被占用 | `ss -ltnp \| grep -E ':(8020\|8021\|8022\|8023\|5557\|5558)'` |
 | 内存 | 建议 ≥1 TB（Engram CPU offload + 权重页缓存 + KV 池宿主内存） | `free -g` |
 
@@ -48,32 +48,34 @@ $EDITOR config/dsv41.local.env
 
 ```bash
 DSV41_ROOTFS=/cache/dsv41-v034-rootfs
-DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1017-w8a8
+DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend
 DSV41_API_KEY=<长随机字符串>       # 生成: openssl rand -hex 32
 ```
 
 配置优先级：**导出的环境变量 > `config/dsv41.local.env` > `config/dsv41.env` > 脚本默认值**。
 所有脚本都会自动 source 这两个文件。
 
+> **默认部署 1214-W8A8**：`scripts/serve.sh` 默认自动加载 `config/dsv41-1214.env`，其中带上了 `libatb.so` / `libascend_hal.so` 的 `LD_LIBRARY_PATH` 环境补丁、served name 与容量；回滚 1017 用 `scripts/serve_1017.sh`。细节见 [1214 部署方案](deploy-1214.md)。
+
 ---
 
 ## 2. 准备权重
 
-权重发布页：ModelScope `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`
-（W8A8_DYNAMIC，142 个 `quant_model_weights-*.safetensors`，约 728 GB）。
+权重发布页：ModelScope `Eco-Tech/DeepSeek-V4.1-Flash-1214-W8A8-Ascend`
+（W8A8_DYNAMIC，139 个 `quant_model_weights-*.safetensors`，727.2 GiB）。
 
 ```bash
 pip install modelscope
-modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8 \
-  --local_dir models/DeepSeek-V4.1-Flash-1017-w8a8
+modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1214-W8A8-Ascend \
+  --local_dir models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend
 ```
 
 校验：
 
 ```bash
-ls models/DeepSeek-V4.1-Flash-1017-w8a8/config.json
-ls models/DeepSeek-V4.1-Flash-1017-w8a8/quant_model_weights-*.safetensors | wc -l   # 142
-du -sh models/DeepSeek-V4.1-Flash-1017-w8a8                                          # ≈728G
+ls models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend/config.json
+ls models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend/quant_model_weights-*.safetensors | wc -l   # 139
+du -sh models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend                                          # ≈727G
 ```
 
 建议：
@@ -407,7 +409,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now dsv41-watchdog
 ## 14. 上线检查清单
 
 - [ ] `npu-smi info` 全部健康，启动前无残留 `VLLMWorker_DP`
-- [ ] 权重 142 个 shard 完整，`config.json` 可读
+- [ ] 权重 139 个 shard 完整，`config.json` 可读
 - [ ] `setuprootfs.sh` 校验通过，`.dsv41-image` 的 digest 与预期一致
 - [ ] `apply_patches.sh verify` 报 6 个 gate 默认值为 1（含 `model.py`）
 - [ ] `third_party/hccl-9.2-libs/`（或 `DSV41_HCCL_LIB_DIR`）就位，`hccl_collective.py` 通过

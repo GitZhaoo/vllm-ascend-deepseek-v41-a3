@@ -1,8 +1,9 @@
 # DeepSeek-V4.1-Flash-1214 部署（权重 = ModelScope 的 W8A8-Ascend 量化包）
 
-本页是 `DeepSeek-V4.1-Flash-1214`（W8A8 量化包）的部署方案：在单台
+本页是 `DeepSeek-V4.1-Flash-1214`（W8A8 量化包）的部署方案，也是本仓库的**默认部署**：在单台
 **8×Ascend 910C（A3，16 die）** 节点上，沿用与 1017 完全相同的 `v0.34.0rc1`
-运行时栈、端口、API key 与 KV 池配置，只替换权重与模型级配置。
+运行时栈、端口、API key 与 KV 池配置，只替换权重与模型级配置。`scripts/serve.sh` 会自动加载
+`config/dsv41-1214.env`；1017-W8A8 保留为回滚基线（`scripts/serve_1017.sh`）。
 
 设计前提：
 
@@ -20,7 +21,8 @@
 |---|---|
 | `config/dsv41.local.env` | **端口 / API key / 拓扑 / 批次**（与 1017 共用，未改动） |
 | `config/dsv41-1214.env` | 本模型的：权重路径、served name、量化方式、容量、KV 池开关、环境补丁、HCCL 模式 |
-| `scripts/serve_1214.sh` | 统一入口：导出 `config/dsv41-1214.env` → `exec scripts/serve.sh` |
+| `scripts/serve_1214.sh` | 显式入口：导出 `config/dsv41-1214.env` → `exec scripts/serve.sh`（`serve.sh` 默认已加载同一份配置） |
+| `scripts/serve_1017.sh` | 回滚入口：导出 1017 模型级覆盖并关闭 1214 默认 env 文件 → `exec scripts/serve.sh` |
 | `scripts/serve.sh` | 既有 v0.34.0rc1 启动栈（T1-C / T2 / P1 默认值 + 全量参数组装） |
 | `rootfs034/` | 运行时树（只读，与 1017 共用） |
 | `logs/` | 运行日志（`serve_dsv41w8a8rc2-<时间>.log`、`router.log`、`watchdog.log`） |
@@ -96,7 +98,7 @@ DSV41_HCCL_OP_EXPANSION_MODE=HOST bash scripts/serve_1214.sh
 ## 5. 启动、停止与验收
 
 ```bash
-# 起（生产用后台）
+# 起（生产用后台；`bash scripts/serve.sh` 默认就是 1214，等价）
 setsid nohup bash -c "bash scripts/serve_1214.sh" > logs/boot-1214w8a8.out 2>&1 < /dev/null &
 
 # 停 / 状态 / 健康
@@ -144,7 +146,7 @@ setsid nohup bash -c "bash scripts/serve_1214.sh" > logs/boot-1214w8a8.out 2>&1 
 ```
 
 回滚到 1017 时做同样两步：`STOP=1 bash scripts/serve_1214.sh` 停 1214，
-再 `bash scripts/serve.sh` 起 1017（同一份 `config/dsv41.local.env`，不需要改文件）。
+再 `bash scripts/serve_1017.sh` 起 1017（同一份 `config/dsv41.local.env`，不需要改文件）。
 
 > 若一台机要同时跑两个模型，必须派生端口族（router / supervisor / rank / KV events / KV 池
 > meta-store-metrics）并把 `DSV41_PID_DIR`、`LOG_DIR` 分开——那是另一个部署形态，本页不覆盖。

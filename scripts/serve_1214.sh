@@ -2,7 +2,8 @@
 # =============================================================================
 # serve_1214.sh — DeepSeek-V4.1-Flash-1214-Ascend 的统一启动入口
 #
-# 同一套部署跑所有 8×Ascend 910C（A3，16 die）节点：
+# 同一套部署跑所有 8×Ascend 910C（A3，16 die）节点（1214-W8A8 已是默认部署；
+# scripts/serve.sh 也会自动加载同一份 config/dsv41-1214.env）：
 #   * 端口、API key、拓扑：来自 config/dsv41.local.env（与 1017 生产同一套）
 #   * 模型与环境补丁：config/dsv41-1214.env
 #   * 运行时：rootfs034（serve.sh 默认，与 1017 用的同一棵树）

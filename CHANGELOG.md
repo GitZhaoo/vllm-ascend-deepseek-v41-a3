@@ -3,6 +3,19 @@
 All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0] — 2026-12-16
+
+### Changed
+
+- **1214-W8A8 为默认部署**：`scripts/serve.sh` 默认自动加载 `config/dsv41-1214.env`
+  （权重路径、served name、容量、KV 池开关、`libatb.so` / `libascend_hal.so` 环境补丁、
+  HCCL 模式）；`scripts/common.sh` 默认值、`config/dsv41.env.example`、
+  `config/dsv41.docker.env.example`、`tests/smoke_test.py` 与文档默认模型同步切到 1214。
+  1017-W8A8 保留为回滚基线，新增 `scripts/serve_1017.sh`（导出 1017 模型级覆盖并关闭
+  1214 默认 env 文件）。
+- **README 实测性能改为 1214-W8A8 读数**：单流 `169.33 / 161.14 / 145.06 / 148.33 tok/s`；
+  双前缀 `c=2..64 = 269.2 / 448.2 / 818.3 / 1,377.3 / 2,471.3 / 4,143.0 tok/s`。
+
 ## [1.1.0] — 2026-12-15
 
 ### Added

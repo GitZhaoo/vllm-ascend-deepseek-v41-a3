@@ -50,7 +50,7 @@ unset _dsv41_cfg _dsv41_env_backup
 
 # ---- paths -----------------------------------------------------------------
 : "${DSV41_ROOTFS:=$DSV41_PROJECT_ROOT/rootfs034}"
-: "${DSV41_MODEL:=$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1017-w8a8}"
+: "${DSV41_MODEL:=$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1214-W8A8-Ascend}"
 : "${DSV41_RESULTS:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_LOG_DIR:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_PID_DIR:=/tmp}"
@@ -58,7 +58,7 @@ unset _dsv41_cfg _dsv41_env_backup
 # ---- service ---------------------------------------------------------------
 : "${DSV41_PORT:=8021}"
 : "${DSV41_HOST:=0.0.0.0}"
-: "${DSV41_SERVED_NAME:=DeepSeek-V4.1-Flash-1017}"
+: "${DSV41_SERVED_NAME:=DeepSeek-V4.1-Flash-1214}"
 : "${DSV41_DP:=2}"
 : "${DSV41_TP:=8}"
 

@@ -160,7 +160,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base-url", default=os.environ.get("DSV41_BENCH_URL", "http://127.0.0.1:8022"))
-    parser.add_argument("--model", default=os.environ.get("DSV41_SERVED_NAME", "DeepSeek-V4.1-Flash-1017"))
+    parser.add_argument("--model", default=os.environ.get("DSV41_SERVED_NAME", "DeepSeek-V4.1-Flash-1214"))
     parser.add_argument("--api-key", default=(os.environ.get("DSV41_API_KEY")
                                               or os.environ.get("DSV41_W8A8_API_KEY")
                                               or os.environ.get("API_KEY", "")))

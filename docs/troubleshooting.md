@@ -40,7 +40,7 @@ tail -n 200 logs/serve_*.log
 | 症状 | 原因 | 修复 |
 |---:|---:|---:|
 | 请求 401 | 启用了 `--api-key`，客户端未带 Bearer | 加 `Authorization: Bearer $DSV41_API_KEY` |
-| 404 `model not found` | `model` 字段与 `--served-model-name` 不一致 | 必须完全一致：`DeepSeek-V4.1-Flash-1017` |
+| 404 `model not found` | `model` 字段与 `--served-model-name` 不一致 | 必须完全一致：`DeepSeek-V4.1-Flash-1214` |
 | 输出乱码 / 控制符 | `--block-size` 不是 128 | 恢复 `DSV41_BLOCK_SIZE=128`（V4.1 混合注意力要求） |
 | 长 prompt 命中缓存后**只输出 1 token**（`finish_reason=stop`） | v0.34 的 SWA bounded replay 默认开，与 prefix caching 冲突 | 必须 `DSV41_NO_SWA_BOUNDED_REPLAY=1`（`serve.sh` 默认） |
 | `--prompt-repeat 1/2`（158 / 316 token）只出 1 token | 极短 prompt 下模型直接输出 EOS，属模型行为 | 单流基准用 `--prompt-repeat ≥ 3`；不要当成吞吐退化 |

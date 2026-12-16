@@ -109,7 +109,7 @@ async def run_level(base_url, model, prompts, max_tokens, concurrency, headers, 
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8021")
-    ap.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--model", default="DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--api-key", default=os.environ.get("DSV41_API_KEY", ""))
     ap.add_argument("--concurrency", default="2,4,8,16,32")
     ap.add_argument("--max-tokens", type=int, default=256)
