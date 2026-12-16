@@ -444,16 +444,53 @@ class Router:
         rank.load_ts = time.monotonic()
 
     # ---- tokenization / routing -----------------------------------------
+    @staticmethod
+    def _normalize_tokenize_messages(messages: Any) -> Any:
+        """Rewrite the chat payload copy sent to /tokenize only.
+
+        A chat assistant message that calls tools normally carries
+        ``content: null``. Pydantic validates that shape into a
+        ``ValidatIterator`` for ``tool_calls`` while the tokenizer's
+        ``deepcopy`` of the message graph then fails with
+        ``cannot pickle '...ValidatIterator' object`` (HTTP 400). The chat
+        route avoids it through a post-validator that /tokenize does not
+        have. The V4.1 tokenizer renders ``content or ""`` for assistant and
+        system messages, so an empty string tokenizes identically (verified:
+        same `prompt_tokens` and same `count=/tokenize` on the live engine).
+        The forwarded inference body is never modified.
+        """
+        if not isinstance(messages, list):
+            return messages
+        needs_rewrite = False
+        for message in messages:
+            if isinstance(message, dict) and "content" in message and message["content"] is None:
+                needs_rewrite = True
+                break
+        if not needs_rewrite:
+            return messages
+        normalized = []
+        for message in messages:
+            if isinstance(message, dict) and "content" in message and message["content"] is None:
+                message = {**message, "content": ""}
+            normalized.append(message)
+        return normalized
+
     def _tokenize_payload(self, body: dict[str, Any]) -> dict[str, Any] | None:
         payload: dict[str, Any] = {}
         if body.get("model"):
             payload["model"] = body["model"]
         if "messages" in body:
-            payload["messages"] = body["messages"]
+            payload["messages"] = self._normalize_tokenize_messages(body["messages"])
             for key in ("tools", "chat_template", "chat_template_kwargs",
-                        "continue_final_message", "add_generation_prompt"):
+                        "continue_final_message", "add_generation_prompt",
+                        "add_special_tokens", "response_format", "media_io_kwargs",
+                        "mm_processor_kwargs"):
                 if key in body:
                     payload[key] = body[key]
+            # ChatCompletionRequest defaults add_special_tokens=False while
+            # TokenizeChatRequest defaults it to True. Pin the Chat effective
+            # default explicitly so omitted fields tokenize identically.
+            payload["add_special_tokens"] = body.get("add_special_tokens", False)
         elif "prompt" in body:
             payload["prompt"] = body["prompt"]
             if "add_special_tokens" in body:
@@ -475,6 +512,29 @@ class Router:
         self._tok_rr += 1
         return healthy[start:] + healthy[:start]
 
+    @staticmethod
+    def _tokenize_error_detail(body: Any) -> str:
+        """Extract field-level validation messages without echoing user inputs."""
+        if not isinstance(body, dict):
+            return "(non-object error body)"
+        error = body.get("error")
+        if isinstance(error, dict):
+            code = error.get("code")
+            message = error.get("message") or error.get("msg")
+            if message is not None:
+                return "code=%s message=%s" % (code, str(message)[:240])
+        detail = body.get("detail") or body.get("errors")
+        if isinstance(detail, list):
+            parts = []
+            for item in detail[:4]:
+                if isinstance(item, dict):
+                    loc = ".".join(str(v) for v in (item.get("loc") or []))
+                    msg = item.get("msg") or item.get("message") or ""
+                    parts.append("%s: %s" % (loc, str(msg)[:160]))
+            if parts:
+                return "; ".join(parts)
+        return "keys=%s" % ",".join(sorted(str(k) for k in body)[:8])
+
     async def _tokenize(self, payload: dict[str, Any], headers: dict[str, str],
                         key: bytes | None = None) -> list[int] | None:
         if key is None:
@@ -482,6 +542,7 @@ class Router:
         cached = self.token_cache.get(key)
         if cached is not None:
             self.token_cache.move_to_end(key)
+            self.stats["tokenize_cache_hits"] = self.stats.get("tokenize_cache_hits", 0) + 1
             return cached
         assert self.session is not None
         tokens = None
@@ -489,13 +550,31 @@ class Router:
             try:
                 async with self.session.post(rank.url + "/tokenize", json=payload, headers=headers,
                                              timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                    self.stats["tokenize_http_%d" % resp.status] = \
+                        self.stats.get("tokenize_http_%d" % resp.status, 0) + 1
                     if resp.status != 200:
+                        if resp.status in (400, 422):
+                            raw = await resp.read()
+                            detail = "unparsable"
+                            try:
+                                detail = self._tokenize_error_detail(json.loads(raw))
+                            except Exception:  # noqa: BLE001
+                                pass
+                            logger.warning("tokenize HTTP %d on rank %d (%d messages): %s",
+                                           resp.status, rank.index, len(payload.get("messages") or []),
+                                           detail)
+                        # 400/401/403/422 are deterministic for this request body/credentials:
+                        # retrying another rank only adds latency without changing the outcome.
+                        if resp.status in (400, 401, 403, 422):
+                            break
                         continue
                     data = await resp.json()
             except Exception:  # noqa: BLE001
+                self.stats["tokenize_network_errors"] = self.stats.get("tokenize_network_errors", 0) + 1
                 continue
             tokens = data.get("tokens")
             if isinstance(tokens, list):
+                self.stats["tokenize_cache_misses"] = self.stats.get("tokenize_cache_misses", 0) + 1
                 break
             tokens = None
         if tokens is None:

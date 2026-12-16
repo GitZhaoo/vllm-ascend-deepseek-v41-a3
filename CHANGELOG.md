@@ -3,6 +3,25 @@
 All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.0] — 2026-12-15
+
+### Added
+
+- **1214-W8A8 权重部署**：`config/dsv41-1214.env` + `scripts/serve_1214.sh` 在完全相同的
+  `v0.34.0rc1` 运行时栈、端口族与 KV 池配置上部署 `DeepSeek-V4.1-Flash-1214`（ModelScope
+  量化包，139 个 safetensors / ≈727.2 GiB）。`DSV41_MODEL` 指向量化包目录、`DSV41_SERVED_NAME`
+  是服务对外名；它与 1017 共用 16 die 与端口族，切换前先停掉当前实例。
+- [`docs/deploy-1214.md`](docs/deploy-1214.md)：1214 部署方案——模型级配置、`libatb.so` /
+  `libascend_hal.so` 环境补丁、HCCL 展开模式（默认 AIV，旧 HDK 可命令行覆盖 HOST）、
+  启动 / 验收 / 回滚。
+
+### Fixed
+
+- **router `/tokenize` 400 on tool-call messages**：带 `tool_calls` 的 assistant 消息通常
+  `content: null`，`/tokenize` 的火 `deepcopy` 会因 Pydantic `ValidatIterator` 不可 pickle
+  抛 400；`scripts/prefix_router.py` 现在只在**发往 `/tokenize` 的 payload 副本**里把
+  `content: null` 归一成 `""`，转发的推理 body 原样不动。`tests/test_router_logic.py` 新增回归用例。
+
 ## [1.0.1] — 2026-12-14
 
 ### Fixed

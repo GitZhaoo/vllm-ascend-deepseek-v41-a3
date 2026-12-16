@@ -348,6 +348,26 @@ class TokenizePayloadTest(unittest.TestCase):
         self.assertNotIn("max_tokens", payload)
         self.assertNotIn("temperature", payload)
 
+    def test_tokenize_payload_fixes_null_message_content_for_tokenize_only(self) -> None:
+        """Assistant tool-call messages carry content=null; /tokenize 400s on it."""
+        router = make_router()
+        original = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"type": "function", "id": "c1", "function": {"name": "f", "arguments": "{}"}}
+                ],
+            },
+        ]
+        payload = router._tokenize_payload({"model": "m", "messages": original})
+        assert payload is not None
+        self.assertIsNone(original[1]["content"])
+        self.assertEqual(payload["messages"][1]["content"], "")
+        self.assertEqual(payload["messages"][1]["tool_calls"], original[1]["tool_calls"])
+        self.assertEqual(payload["messages"][0], original[0])
+
     def test_tokenize_targets_rotate_over_healthy_ranks(self) -> None:
         router = make_router()
         first = [router._tokenize_targets()[0].index for _ in range(4)]

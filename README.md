@@ -7,6 +7,8 @@ vLLM Ascend 的 fork。
 
 > **2026-12-14 稳定性修复（关闭 A3 多流 Engram 重叠）**：在保留 `DSV41_FUSED_MC2=3` 及 T1-C/T2/P1 全部优化的前提下，把 `DSV41_ENGRAM_OVERLAP` 默认值由 `1` 改为 `0`（对齐上游 `ascend_config.py` 在 A3 上的默认策略），消除 Layer 0 满核 `MegaMoE`（48/48 AIV + `SyncAll<true>()`）与 `_engram_prepare_stream` 上 TP=8 HCCL AIV `AllGather` 并发导致的跨流 AIV 核资源 AB-BA 死锁；完整定位与设备转储证据见 [2026-12-14 事故分析](docs/ops-incidents-2026-12-14.md)。
 
+> **2026-12-15 新增 1214-W8A8 权重部署**：在完全相同的 `v0.34.0rc1` 运行时栈、端口族与 KV 池配置上，可用 `config/dsv41-1214.env` + `scripts/serve_1214.sh` 部署 `DeepSeek-V4.1-Flash-1214`（ModelScope 量化包 727 GiB，服务对外名 `DeepSeek-V4.1-Flash-1214`）。它与 1017 共用 16 die 与端口族，切换前先停掉当前实例；完整方案见 [1214 部署方案](docs/deploy-1214.md)。
+
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
 ![Stack](https://img.shields.io/badge/vLLM_Ascend-v0.34.0rc1-orange.svg)
 
@@ -91,11 +93,28 @@ bash scripts/serve.sh
 
 HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deployment.md)。
 
+## 1214-W8A8 权重部署（可选）
+
+`config/dsv41-1214.env` + `scripts/serve_1214.sh` 在**同一套**端口 / API key / KV 池配置上部署
+`DeepSeek-V4.1-Flash-1214`（`DSV41_MODEL` 指向 ModelScope 的 W8A8 量化包目录）。与 1017 共用
+16 个 die 与端口族，切换前先停掉当前实例：
+
+```bash
+STOP=1 bash scripts/serve.sh
+setsid nohup bash -c "bash scripts/serve_1214.sh" > logs/boot-1214w8a8.out 2>&1 < /dev/null &
+STATUS=1 bash scripts/serve_1214.sh
+curl --noproxy '*' http://127.0.0.1:8021/health
+```
+
+模型参数、`libatb.so` / `libascend_hal.so` 环境补丁、HCCL 展开模式（默认 AIV，旧 HDK 命令行覆盖
+HOST）与回滚步骤见 [1214 部署方案](docs/deploy-1214.md)。
+
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
 | [deployment.md](docs/deployment.md) | 从零到可服务：rootfs、补丁、OPP、自研算子、HDK 兼容、回滚 |
+| [deploy-1214.md](docs/deploy-1214.md) | 1214-W8A8 权重部署：模型级配置、环境补丁、HCCL 模式、启动/切换/回滚 |
 | [offline-deployment.md](docs/offline-deployment.md) | 离线 / 旧 glibc 宿主的 docker 运行时（含 v0.34 镜像切法） |
 | [architecture.md](docs/architecture.md) | 进程与端口拓扑、请求链路、prefix router、KV 池、显存布局 |
 | [performance-changelog.md](docs/performance-changelog.md) | 每个版本 / 优化改了什么、拿到多少、如何复现 |
@@ -105,15 +124,11 @@ HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deploym
 
 ## 后续优化方向
 
-基于单步内核画像（稳态 `25.6 ms/step`、`1,668` kernels/step、纯 NPU 空闲仅 3%）与 v0.34.0rc1 源码逐点核验，以下 3 项具备明确软件优化空间（**尚未合入上述实测数据**）：
+- **融合 `HcPre` 与后续 `RMSNorm`**：减少解码中的中间张量读写。
+- **探索 INT8 序列并行通信**：仅对可直接消费量化输入的注意力路径传输 INT8 激活与量化尺度，其他路径保留原实现。
+- **探索 DSpark 分片采样**：优先验证贪心解码路径，减少全词表 logits 的跨卡传输。
 
-| 优化方向 | 当前开销（P0 实测） | 预期收益 | 实现依据 |
-|---|---:|---:|---|
-| **`HcPre v8 + RmsNorm` 融合** | `HcPre` 1.519 ms + `RmsNorm` 0.695 ms（86 处紧邻） | **−0.45 ~ −0.80 ms/step** | `model.py` 每层 attn/ffn 入口均紧邻调用；可在 `HcPre v8` 的 AIV 核尾直接对输出 `y` 做 RMSNorm，省去 86 次核启动与 GM 往返 |
-| **非 Indexer 层 INT8 `sp_all_gather`** | `hcom_allGather` 1.671 ms（107×）+ 重复动态量化 | **−0.50 ~ −0.80 ms/step** | 43 层中有 35 层仅 `wq_a`/`wkv` 消费输入（共享 W8A8 量化）；将 `npu_rms_norm_dynamic_quant` 前移至 `sp_all_gather` 之前，数学等价且通信量近减半（8 个 index source 层保持 BF16） |
-| **DSpark 5 步 Markov 分片采样** | 5 步串行全词表 `allGather` + `ArgMax`/`Copy`/`MaskedFill` | **−0.60 ~ −1.00 ms/step** | 借助上游预留的 `sample_sequential` / `compute_draft_logits_local` 钩子，在 TP8 本地分片 logits 上完成 `logits + markov_bias` 与局部 Top-1/Top-K，再用极小标量 `allGather` 替代 5 次全词表通信 |
-
-> **未列入方向**：`MegaMoE`（10.94 ms，42.8%）属上游黑盒算子，部署层无旋钮；显存利用率 `0.93` 峰值仅余 `1.82 GiB/die`，不宜继续上调。
+以上为候选方向，尚未实现或计入性能数据。
 
 ## 许可证与致谢
 
