@@ -3,6 +3,39 @@
 All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.0] — 2026-12-20
+
+Round-2 / Round-3 / Round-3.1 性能优化、静态核快加载与稳定性补丁同步。
+
+### Added
+
+- **Warm / Cold Prefill FULL ACLGraph（`vllm-0.34.0/0003-warm-cold-prefill-aclgraph.patch`）**：
+  将热前缀尾与 ≤2112 token 的冷 Prefill 纳入 FULL ACLGraph（13 个 Prefill 桶），大幅压低冷热 TTFT 与突发并发尾延迟。
+- **NPU Fast `greedy_argmax`（`vllm-0.34.0/0004-fast-greedy-argmax.patch`）**：
+  通过 `VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX=1` 消除 DSpark 贪心采样路径的冗余 NaN 掩码全词表扫描。
+- **F1 KV 写入链 Triton 融合（`vllm-ascend-v0.34/0406-fuse-kv-rope-scatter.patch`）**：
+  新增 `kv_norm_partial_rope_scatter.py`，单次 Triton launch 融合 `kv_norm + partial RoPE + SWA scatter`（`VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER=1`）。
+- **Capture-time Static Kernel + A3 加固版 `0008` 预装快照快加载（`0408-static-kernel-a3-fast-reload.patch` + `torch-npu-v0.34/0001-static-kernel-opp-env.patch`）**：
+  补齐 A3 原生 rootfs 下 Static Kernel 全部 5 处修复（`tbe` `PYTHONPATH`、`enable_super_kernel=false`、`op_compiler` OPP 路径隔离、`makeself*.sh +x`、`HcPre`/`HcPost` 黑名单防覆盖自研算子），并支持 DP2 16-rank 全局共识校验与预装静态核快照快加载；`scripts/serve.sh` 新增 `DSV41_SUPER_KERNEL`、`DSV41_STATIC_KERNEL_WORKDIR`、`DSV41_STATIC_KERNEL_FAST_RELOAD`、`DSV41_NUM_GPU_BLOCKS_OVERRIDE` 及未打补丁 rootfs 的安全回退预检。
+- **多模态 `encoder_cache_size` 解耦（`vllm-0.34.0/0005-encoder-cache-tokens.patch`）**：
+  支持单独通过 `V41_ENCODER_CACHE_TOKENS=32768` 放大缓存而不提高计算预算/HBM 峰值。
+- **Engram ≤5 GiB 分块主机内存注册（`vllm-ascend-v0.34/0407-engram-chunked-register-21566.patch`）**：
+  适配 `vllm-ascend#21566`，按 `CHUNK_ROWS` 对齐 ≤5 GiB 分块调用 `aclrtHostRegisterV2` 并支持部分失败回滚，兼容新版本 HDK。
+- **V4.1 对话文本字面图像占位符转义（`vllm-0.34.0/0002-deepseek-v41-literal-image-placeholder.patch`）**：
+  将文本 / reasoning / tool_reference 中的字面图像占位符做零宽字符转义，避免日志或工具回放内容触发 400 报错，同时保留真实多模态图像占位符。
+- **可选 Round-4 补丁归档（`scripts/patches/optional/round4-eager-ttft/`）**：
+  提供 `0009` eager 单流 QKV 与 TTFT CPU 快路径子集的手动 opt-in 补丁及实测记录（不进默认 `series.conf`）。
+- **回归单测**：新增 `tests/ut/vllm/test_literal_image_placeholder.py`、`tests/ut/compilation/test_static_kernel_fast_reload.py` 与 `tests/ut/engram/test_engram_chunked_register.py`。
+
+### Changed
+
+- **`config/dsv41-1214.env` 升级至 Round-3.1 生产配置**：
+  固化 15 个核心 6N Decode 图桶、13 个 Warm/Cold Prefill FULL 桶（≤2112）、`VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX=1`、`VLLM_ASCEND_V41_LIMIT_CORE_{AUX,MAIN}_AIV=0`、`DSV41_NPUGRAPH_EX=0`、`DSV41_STATIC_KERNEL=1`、`DSV41_SUPER_KERNEL=0`、`DSV41_DISABLE_COMPILE_CACHE=0`、`V41_ENCODER_CACHE_TOKENS=32768`、`DSV41_NUM_GPU_BLOCKS_OVERRIDE=25985` 与 `DSV41_STATIC_KERNEL_FAST_RELOAD=1`。
+- **`scripts/apply_patches.sh` 扩展至三组件管理**：
+  在 `vllm-ascend` 与 `vllm` 之外自动管理 `torch-npu` 补丁、在 `apply` 时补齐 `makeself*.sh` 执行权限，并支持新补丁校验与新增文件的干净回滚。
+- **实测性能提升（1214-W8A8，8×Ascend 910C）**：
+  单流 2K **178.20–180.60 tok/s**（峰 181.40，**22.38–22.62 ms/step**）、8K **175.53**、16K **160.06**、32K **154.51 tok/s**；冷启动 TTFT ~512 / ~1K / ~2K = **87.2 / 118.7 / 189.2 ms**；双前缀并发 `c=2..64` = **320.5 / 561.5 / 1,046.3 / 1,731.8 / 2,965.7 / 4,701.1 tok/s**（快加载复测 `c=64` 达 **4,772.0 tok/s**）；二次冷启耗时 **40.6 min → 6.4 min**（63 张图捕获 **2,127 s → 64 s**）。
+
 ## [1.2.0] — 2026-12-16
 
 ### Changed

@@ -1,24 +1,36 @@
 # 补丁与自研 A3 算子
 
-本仓库只保留 **v0.34.0rc1 栈实际执行**的补丁：`vllm` 侧 1 个、`vllm-ascend` 侧 6 个
-（其中 2 个默认关闭的 A/B 位），加上 2 个 AscendC 算子头文件与 1 个 OPP 覆盖层构建脚本。
+本仓库只保留 **v0.34.0rc1 栈实际执行**的补丁：`vllm` 侧 5 个、`vllm-ascend` 侧 10 个
+（其中 2 个可选不在默认序列）、`torch_npu` 侧 1 个，加上 1 组可选 Round-4 补丁、2 个 AscendC 算子头文件与 1 个 OPP 覆盖层构建脚本。
 
 ```
 scripts/patches/
 ├── vllm-0.34.0/
 │   ├── 0001-expert-map-log-cpu.patch
+│   ├── 0002-deepseek-v41-literal-image-placeholder.patch
+│   ├── 0003-warm-cold-prefill-aclgraph.patch
+│   ├── 0004-fast-greedy-argmax.patch
+│   ├── 0005-encoder-cache-tokens.patch
 │   └── series.conf
-└── vllm-ascend-v0.34/
-    ├── 0202-limit-core-num.patch
-    ├── 0301-decode-profiler.patch
-    ├── 0401-wo-a-2d-nz-fix.patch
-    ├── 0402-engram-wkv-tp.patch
-    ├── 0403-triton-slot-mapping-qnorm-fuse.patch
-    ├── 0404-a3-async-device-metadata.patch
-    ├── 0405-megamoe-shared-overlap.patch        # 可选，不在 series.conf
-    ├── series.conf
-    ├── hc_pre_a3/hc_pre_aiv48.h                 # HcPre v8（AscendC）
-    └── hc_post_a3/hc_post_aiv_fast.h            # HcPostAivFast（AscendC）
+├── vllm-ascend-v0.34/
+│   ├── 0202-limit-core-num.patch
+│   ├── 0301-decode-profiler.patch               # 可选，不在 series.conf
+│   ├── 0401-wo-a-2d-nz-fix.patch
+│   ├── 0402-engram-wkv-tp.patch
+│   ├── 0403-triton-slot-mapping-qnorm-fuse.patch
+│   ├── 0404-a3-async-device-metadata.patch
+│   ├── 0405-megamoe-shared-overlap.patch        # 可选，不在 series.conf
+│   ├── 0406-fuse-kv-rope-scatter.patch
+│   ├── 0407-engram-chunked-register-21566.patch
+│   ├── 0408-static-kernel-a3-fast-reload.patch
+│   ├── series.conf
+│   ├── hc_pre_a3/hc_pre_aiv48.h                 # HcPre v8（AscendC）
+│   └── hc_post_a3/hc_post_aiv_fast.h            # HcPostAivFast（AscendC）
+├── torch-npu-v0.34/
+│   ├── 0001-static-kernel-opp-env.patch
+│   └── series.conf
+└── optional/
+    └── round4-eager-ttft/                       # 可选 opt-in（0009 + ttft 子集）
 ```
 
 基线：`vllm-ascend v0.34.0rc1`（`f76408c`）与 `vllm 0.34.0`（v0.34.0rc1-a3 镜像自带）。
@@ -38,6 +50,34 @@ IndexError: Dimension out of range (expected to be in range of [-1, 0], but got 
 
 最小复现：`torch.where(torch.arange(384, device="npu") != -1)[0]`。
 该函数只用于日志，补丁把它改到 CPU 上算。**不解决这一条后续所有步骤都起不来服务。**
+
+### 0002 — V4.1 对话文本字面图像占位符转义（`vllm/tokenizers/deepseek_v41.py`）
+
+原实现遇到普通文本（例如日志回放、工具返回或 reasoning 字段）里含保留图像占位符字面量时会直接抛
+`ValueError`（HTTP 400）。补丁改为在 `_normalize_messages()` 中插入零宽字符（`\u200b`）对文本中的字面占位符做转义，
+同时保持真实 `image_url` / `input_image` 块的多模态占位符不受影响。回归测试见
+`tests/ut/vllm/test_literal_image_placeholder.py`。
+
+### 0003 — Warm / Cold Prefill FULL ACLGraph（`vllm/v1/worker/gpu/{model_runner,cudagraph_utils}.py`）
+
+在 `FULL_DECODE_ONLY` 模式下，将命中前缀后的热尾 prefill 与长度 `≤2112` 的冷 prefill 也纳入 FULL ACLGraph
+捕获与回放，避免小 prefill 回退 eager 触发 Host 下发瓶颈与突发并发尾延迟：
+
+- `VLLM_ASCEND_V41_WARM_PREFILL_GRAPH`（默认 0，`config/dsv41-1214.env` 设为 `128`）
+- `VLLM_ASCEND_V41_COLD_PREFILL_GRAPH`（默认 0，`config/dsv41-1214.env` 设为 `2112`）
+- `VLLM_ASCEND_V41_WARM_PREFILL_BUCKETS`（自定义 Prefill 图桶列表，`14..2112` 共 13 桶）
+
+### 0004 — NPU Fast `greedy_argmax`（`vllm/v1/worker/gpu/sample/greedy_argmax.py`）
+
+DSpark 顺序采样路径在 NPU 上默认走 `logits.masked_fill(logits.isnan(), -inf).argmax(-1)`，每步对
+129K 词表做多次全表扫描。打开 `VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX=1` 后直接走 `logits.argmax(dim=-1)`，
+有限 logits 下与原实现完全等价。
+
+### 0005 — 多模态 `encoder_cache_size` 解耦（`vllm/config/scheduler.py`）
+
+新增 `V41_ENCODER_CACHE_TOKENS` 与 `V41_ENCODER_COMPUTE_TOKENS` 两个独立环境变量（默认 0 = 上游行为），
+允许只放大缓存容量（如 `32768`）来规避多模态“encoder cache 满 + 前缀命中图像位导致 `num_new_tokens=0`”调度挂起，
+而不拉高单步计算预算与视觉激活峰值显存，对纯文本零开销。
 
 ### 0202 — 多流 vector 核预算（`attention/dsa_v41.py`，默认关）
 
@@ -113,6 +153,42 @@ gate：`VLLM_ASCEND_V41_A3_ASYNC_METADATA`（默认 1）。
 **收益**：`fused_mc2=2` 组合步长从 30.09–30.38 压回 26.90–27.07 ms/step，
 但综合仍略逊 `fused_mc2=3`（T1-A/T1-C），因此**不在默认序列**里；
 想自己 A/B 时手工 `git apply` 该补丁。
+
+### 0406 — F1：`kv_norm + partial RoPE + SWA scatter` Triton 融合（`ops/triton/…`、`attention/dsa_v41.py`）
+
+新增 `vllm_ascend/ops/triton/kv_norm_partial_rope_scatter.py`，用单次 Ascend Triton kernel launch
+替换 `dsa_v41.py` 辅流中的 `kv_norm → apply_rotary → _write_swa_cache` 三段算子，严格复现 FP32 均方根与
+interleave partial RoPE 舍入契约。gate：`VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER`（默认 0，`config/dsv41-1214.env` 设为 `1`）。
+
+**收益**：单流四档步长稳定下降 **0.23–0.52 ms/step**，`c=4..32` 吞吐 **+1.2% ~ +3.9%**，`temperature=0` 逐字节一致。
+
+### 0407 — Engram ≤5 GiB 分块主机内存注册（`models/deepseek_v41/engram/npu.py`）
+
+对应上游 `vllm-ascend#21566`：原生 `HostUvaBuffer` / `SharedUvaBuffer` 单次对整张 >12 GiB 表调用
+`aclrtHostRegisterV2`，在新版 HDK（26.1.1+）下会返回 `rc=207001`。补丁按 `MAX_HOST_REGISTER_BYTES=5 GiB`
+且对齐 `CHUNK_ROWS` 分块注册与释放，并支持部分注册失败时回滚已注册块。CPU mock 单测见
+`tests/ut/engram/test_engram_chunked_register.py`。
+
+### 0408 — A3 Static Kernel 黑名单保护 + `0008` 预装快照快加载（`compilation/static_kernel.py`、`worker/worker.py`）
+
+合并两项 A3 Static Kernel 关键改造：
+
+1. **自研算子黑名单保护**：将 `"HcPre"` 与 `"HcPost"` 加入 `STATIC_KERNEL_BLACKLIST`（并支持
+   `VLLM_ASCEND_STATIC_KERNEL_BLACKLIST` 扩展），防止静态核编译产出覆盖自研 `HcPre v8` / `HcPostAivFast` 导致 tiling 不匹配与 UB 越界（`retCode=0x31`）。
+2. **A3 加固版 `0008` 快加载**：支持将已安装的静态核目录持久化为本地快照，并通过 24 位 SHA-256 指纹（含 DP 规模、`enable_npugraph_ex`、全部 V4.1 图桶/融合开关与黑名单）及 **DP2 16-rank 全局 `all_reduce` 共识**校验，避免部分命中引发 Gloo 屏障超时死锁。配合 `DSV41_NUM_GPU_BLOCKS_OVERRIDE=25985` 消除动态 profiling 的 ±1 block 抖动后，二次重启 16/16 rank 在 **~0.65 s** 命中快照，63 张 FULL 图捕获 **2,127 s → 64 s（33.2×）**，整机重启 **40.6 min → 6.4 min**。单测见 `tests/ut/compilation/test_static_kernel_fast_reload.py`。
+
+### `torch-npu-v0.34/0001` — `op_compiler` 子进程 OPP 路径隔离（`torch_npu/.../static_kernel.py`）
+
+当启用外部 OPP 覆盖层（如 `ASCEND_OPP_PATH=state/opp-dispatch-v2-fix`）时，`op_compiler` 会错误地以
+`dirname(ASCEND_OPP_PATH)` 推导平台配置目录而失败。该补丁仅为 `op_compiler` 子进程把 `ASCEND_OPP_PATH` 设为
+`$ASCEND_HOME_PATH/opp`，运行时主进程仍完整保留 `opp-dispatch-v2-fix`。`scripts/apply_patches.sh apply` 会在检测到 rootfs
+内存在 `torch_npu` 时自动应用该补丁，并补齐 CANN `makeself*.sh` 的可执行权限。
+
+### 可选 Round-4 补丁（`scripts/patches/optional/round4-eager-ttft/`，默认不进 `series.conf`）
+
+包含 `0009-dsa-v41-eager-single-stream-qkv.patch`（eager prefill 期单流 QKV 投影）与 `ttft-cpu-opt-subset.patch`
+（`validate_token_ids` `np.frombuffer` 快路径 + `DecodeStream` 32 token 尾窗口）。实测长上下文与高并发呈小幅净正向，
+详见同目录 [`README.md`](../scripts/patches/optional/round4-eager-ttft/README.md)。
 
 ---
 
@@ -194,8 +270,8 @@ bash scripts/apply_patches.sh revert --force
 
 细节：
 
-- 默认管理两个组件：`$DSV41_ROOTFS/vllm-workspace/vllm-ascend` 与
-  `$DSV41_ROOTFS/vllm-workspace/vllm`；
+- 默认管理三个组件：`$DSV41_ROOTFS/vllm-workspace/vllm-ascend`、
+  `$DSV41_ROOTFS/vllm-workspace/vllm`，以及（检测到 site-packages 时自动启用的）`torch-npu`，并在 `apply` 时补齐 CANN `makeself*.sh` 执行权限；
 - 单组件调试可用 `SRC=` / `PATCH_DIR=` 覆盖；
 - 目标不是 git 工作树时自动退回 `patch -p1`，但 `revert` 仍需 git；
 - 每个 marker 记录补丁 SHA-256 与 `series.fingerprint`（series.conf + 各补丁 + 目标 HEAD）。

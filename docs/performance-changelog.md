@@ -191,35 +191,106 @@ python3 scripts/bench_stream.py --base-url http://127.0.0.1:8022 --prompt-repeat
 
 ---
 
-## 10. 当前基线（v0.34.0rc1 + T2 + P1）
+## 10. 1214-W8A8 二阶段优化：Warm Prefill FULL ACLGraph + F1 KV 融合（2026-12-16）
 
-**单流 decode**（`:8022`，256 输出，1 warmup + 3 取中位）：
+2026-12-15 起默认权重切换至 `DeepSeek-V4.1-Flash-1214-W8A8-Ascend`（12-15 基线：单流 2K/8K/16K/32K =
+169.33 / 161.14 / 145.06 / 148.33 tok/s，24.50–24.71 ms/step；双前缀 `c=2..64` =
+269.2 / 448.2 / 818.3 / 1,377.3 / 2,471.3 / 4,143.0 tok/s）。在此基线上叠加两项优化：
 
-| 输入 | tok/s | TTFT | 接受率 / tok/step | ms/step |
-|---:|---:|---:|---:|---:|
-| ≈2.0K | **169.82** | 179.5 ms | 63.5% / 4.18 | **24.70** |
-| ≈8.2K | **167.06** | 203.6 ms | 61.9% / 4.10 | **24.61** |
-| ≈16.4K | **161.34** | 211.2 ms | 59.2% / 3.96 | **24.63** |
-| ≈32.9K | **148.73** | 236.0 ms | 52.7% / 3.64 | **24.55** |
+- **EXP-1a/1b（Warm Prefill FULL ACLGraph）**：`VLLM_ASCEND_V41_WARM_PREFILL_GRAPH=128`，将命中 prefix cache 后的短热尾 prefill 纳入 FULL ACLGraph，消除回落 eager 的 Host 下发瓶颈；
+- **F1（`0406-fuse-kv-rope-scatter.patch`）**：`VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER=1`，新增 Triton 核 `kv_norm_partial_rope_scatter.py` 单次发射融合 `kv_norm + interleave partial RoPE + SWA scatter`。
 
-**双前缀并发**（`:8021`，2,058 / 2,018 token 输入，256 输出）：
-
-| 并发 | 整机聚合 tok/s | 每请求 decode tok/s | TTFT 中位 |
-|---:|---:|---:|---:|
-| 2 | **285.9** | 163.9 | 192 ms |
-| 4 | 480.8 | 139.1 | 194 ms |
-| 8 | 850.7 | 127.4 | 349 ms |
-| 16 | **1,489.0** | 111.1 | 345 ms |
-| 32 | **2,643.3** | 97.6 | 383 ms |
-| 64 | 4,215.3 | 79.9 | 468 ms |
+**实测**：单流 2K/8K/16K/32K 步长降至 **24.06–24.35 ms/step**，TTFT 降 **−29% ~ −59%**（2K 189.0 → **77.2 ms**）；双前缀 `c=2..64` 提至 **294.6 / 502.6 / 920.1 / 1,578.8 / 2,722.9 / 4,340.4 tok/s**（**+4.8% ~ +14.6%**，TTFT −30% ~ −69%），`temperature=0` 逐字节一致。
 
 ---
 
-## 11. 已实测排除的方向（不要重复投入）
+## 11. Round-2：Warm/Cold Prefill FULL ACLGraph（≤2112）+ Fast `greedy_argmax` + 释放 `AUX_AIV=0`（2026-12-17）
+
+**改了什么**：
+
+- **Warm/Cold Prefill FULL 桶扩展（`0003-warm-cold-prefill-aclgraph.patch`）**：将 `VLLM_ASCEND_V41_COLD_PREFILL_GRAPH` 扩至 `2112` 并配置 13 个 Prefill FULL 桶（`14..2112`），覆盖高并发热尾突发与 `≤2K` 冷 Prefill；
+- **NPU Fast `greedy_argmax`（`0004-fast-greedy-argmax.patch`）**：`VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX=1`，砍掉 DSpark 顺序采样中每步 15 次冗余全词表 NaN 掩码扫描；
+- **释放过期核限制**：F1 融合后辅流不再是瓶颈，设 `VLLM_ASCEND_V41_LIMIT_CORE_AUX_AIV=0`、`MAIN_AIV=0`。
+
+**实测**：
+
+- 单流 2K/8K/16K/32K 步长压至 **23.91–24.39 ms/step**（同配置峰值 2K **172.78 tok/s · 23.96 ms/step**、8K **167.31 tok/s**）；
+- 冷启 TTFT（`cached_tokens=0`）：**~512 tok 210.8 → 113.0 ms（−46.4%）**、**~1K tok 232.1 → 145.7 ms（−37.2%）**；
+- 双前缀并发 `c=2..64` = **298.4 / 507.4 / 978.8 / 1,630.6 / 2,826.0 / 4,598.9 tok/s**（`c=16` TTFT **249.7 → 153.0 ms，−38.7%**）。
+
+---
+
+## 12. Round-3 & Round-3.1：Capture-time Static Kernel + `0008` 快加载（2026-12-17）
+
+**改了什么**：逐层定位并修复此前 A3 原生 rootfs 无法启用 Static Kernel 的全部 **5 个根因**：
+
+1. `scripts/serve.sh` `PYTHONPATH` 补齐 `$CANN/opp/built-in/op_impl/ai_core/tbe`；
+2. 显式透传 `enable_super_kernel=false`（规避 A3 `AclskOptimize error 500001` 卡死）；
+3. `torch-npu-v0.34/0001-static-kernel-opp-env.patch` 仅为 `op_compiler` 子进程隔离 `ASCEND_OPP_PATH=$ASCEND_HOME_PATH/opp`（运行时仍保留 `opp-dispatch-v2-fix`）；
+4. `scripts/apply_patches.sh` 补齐 CANN `makeself*.sh` 执行权限；
+5. `0408-static-kernel-a3-fast-reload.patch` 将 `"HcPre"` / `"HcPost"` 加入静态核黑名单（保护自研 `HcPre v8` / `HcPostAivFast` 不被覆盖导致 UB 越界 `0x31`）。
+
+同时由 `npugraph_ex=1`（Mode A，异构形状下服务期触发 `run_eagerly_compile` 会致 DP2 Gloo 180 s 超时）切至 **Capture-time Static Kernel（Mode B：`npugraph_ex=0 + static_kernel=1 + super_kernel=0`）**，启动捕获期锁步编译全部 35 Target + 28 DSpark = 63 张图，配合 15 个核心 6N Decode 桶；并合入 `0005-encoder-cache-tokens.patch`（`V41_ENCODER_CACHE_TOKENS=32768`）与 `0407-engram-chunked-register-21566.patch`（Engram ≤5 GiB 分块注册）。
+
+**Round-3.1 启动加速（`0008` 快加载 + `NUM_GPU_BLOCKS_OVERRIDE=25985`）**：消除动态显存 profiling ±1 block 抖动导致的静态核缓存失效，并在 `0408` 中实现 DP2 16-rank 全局共识校验与本地预装快照快加载：
+
+| 指标 | 首次冷编（建快照） | **二次重启（0008 快加载）** | 加速 |
+|---|---:|---:|:---|
+| 静态核加载 | 63 桶编译 + 保存 136 MiB 快照 | **16/16 rank 0.64–0.66 s 命中，`compile_start=0`** | 跳过全部编译与 `.run` 安装 |
+| 63 张 FULL 图捕获 | 2,127 s（35.5 min） | **64–65 s（1.1 min）** | **33.2×** |
+| 整机冷启至全端口 200 | 2,438 s（40.6 min） | **383 s（6.4 min）** | **6.4×** |
+
+---
+
+## 13. 可选 Round-4：Eager 单流 QKV + TTFT CPU 快路径子集（2026-12-20，opt-in）
+
+`scripts/patches/optional/round4-eager-ttft/` 收录两项手动可选补丁（不进默认 `series.conf`）：
+`0009-dsa-v41-eager-single-stream-qkv.patch`（eager prefill 走单流 QKV）与 `ttft-cpu-opt-subset.patch`
+（`validate_token_ids` `np.frombuffer` 快路径 + `DecodeStream` 32 token 尾窗口）。同机配对 A/B 实测长 prompt 单流
+**+1.3% ~ +2.6%**、冷长上下文（8K/32K/128K）TTFT **−1.7% ~ −2.1%**、`c=16/32` 聚合 **+2.1%**，`temperature=0` 一致；
+详见 [`scripts/patches/optional/round4-eager-ttft/README.md`](../scripts/patches/optional/round4-eager-ttft/README.md)。
+
+---
+
+## 14. 当前基线（v0.34.0rc1 + Round-3 / Round-3.1，默认部署 1214-W8A8）
+
+**单流 decode**（`:8022`，256 输出，1 warmup + 3 取中位）与冷启 TTFT（`cached_tokens=0`）：
+
+| 输入 | tok/s | TTFT | ms/step | 备注 |
+|---:|---:|---:|---:|:---|
+| ≈2.0K (r=13) | **178.20** | **72.4 ms** | **22.62** | Round-3.1 快加载复测 **180.60 tok/s（22.44 ms/step）**，EXP-8b 峰值 **181.40 tok/s（22.38 ms/step）** |
+| ≈8.2K (r=52) | **175.53** | **81.7 ms** | **22.59** | 峰值 **178.31 tok/s** |
+| ≈16.4K (r=104) | **160.06** | **114.8 ms** | **22.60** | 峰值 **162.88 tok/s** |
+| ≈32.9K (r=200) | **154.51** | **182.5 ms** | **22.57** | EXP-8b 实测 **157.61 tok/s（22.42 ms/step）** |
+| 冷 ~512 / ~1K / ~2K | — | **87.2 / 118.7 / 189.2 ms** | — | Cold Prefill FULL ACLGraph + Static Kernel |
+
+**双前缀并发**（`:8021`，2,058 / 2,018 token 输入，256 输出，5 轮中位 `--strict`）：
+
+| 并发 | 整机聚合 tok/s | 每请求 decode tok/s | TTFT 中位 |
+|---:|---:|---:|---:|
+| 2 | **320.5** | **169.8** | **86.0 ms** |
+| 4 | **561.5** | **148.4** | **85.4 ms** |
+| 8 | **1,046.3** | **140.3** | **112.2 ms** |
+| 16 | **1,731.8** | **119.5** | **150.9 ms** |
+| 32 | **2,965.7** | **104.1** | **234.8 ms** |
+| 64 | **4,701.1**（快加载复测 **4,772.0**） | **84.9** | **381.2 ms** |
+
+可用热 KV 维持 **13.10 GiB/die**（`NUM_GPU_BLOCKS_OVERRIDE=25985`），图捕获 1.06–1.07 GiB，`temperature=0` 输出与基线逐字节一致。
+
+---
+
+## 15. 已实测排除的方向（不要重复投入）
 
 | 改动 | 结果 |
 |---:|---:|
-| `enable_static_kernel=1`（连带 SuperKernel） | `static kernel compile fail` 后图捕获卡死 >12 min |
+| `enable_super_kernel=1`（或 `npugraph_ex=1` 配 `static_kernel=1`） | `super_kernel=1` 触发 A3 `AclskOptimize 500001` 卡死；`npugraph_ex=1` 在 DP2 异构形状下服务期触发 `run_eagerly_compile` 致 180 s Gloo 超时（**注**：单纯 `enable_static_kernel=1` 在关闭 `npugraph_ex`/`super_kernel` 并完成 §12 的 5 处修复后已验证可用且带来大幅收益） |
+| `F2a + F2b` Indexer Triton 五核合一 | 单流步长反增 **+0.62 ~ +0.85 ms/step**（解码 T 过小并行度不足 + 额外 event 同步），已回退 |
+| `dspark_draft_topk=64`（M1 / True M1-Plus） | NPU `topk(64)` over 129K 耗时反超收益，步长反增 **+0.08 ~ +0.40 ms/step**，已回退 |
+| `DP1 × TP16 × EP16` | 硬架构阻断：`o_groups=8` 与 `Engram hash cols=24` 均不能被 16 整除 |
+| `DSV41_ADAPTIVE_VERIFY=0` | 单流退化 **+0.95 ms/step** 且长序列不稳定，已回退 |
+| `0006-tp-shard-qli` | `FULL ACLGraph + varlen_decode` 下捕获与回放 `num_reqs` 不等，A3 默认不启用 |
+| `kv_cache_utils.py` block-hash fast path | DSpark 接受率下跌 7–10 个百分点、单流吞吐跌 10–13%，已排除 |
+| Super-Slot KV 打包（0010） | 同 HBM 下 KV blocks +46.5%，但短 prompt 单流 −0.6% ~ −1.8%、冷启 512/1K/2K TTFT +3~5 ms，未纳入默认 |
 | DP4/TP4 或 DP8/TP2 | 124.0 / 119.2 tok/s，低于 DP2/TP8；DP8/TP2 的 KV 放不下 1M 上下文 |
 | `num_speculative_tokens=8` | 120.8（接受率跌到 33%）；K=5 是最优点 |
 | W4A8 权重 | 121.1，单流低于 W8A8（W4A8 价值在并发 / 带宽） |

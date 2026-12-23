@@ -12,8 +12,8 @@
   模型级差异，启动入口 `scripts/serve_1214.sh` 复用既有的 `scripts/serve.sh`。
 - **所有部署文件都在本仓库内**：配置、脚本、文档、日志、pid 都落在仓库内或宿主标准位置，
   节点上不留 rootfs 副本、不依赖 `/etc` 标记文件。
-- **运行时树就是仓库里的 `rootfs034`**（vLLM Ascend v0.34.0rc1-a3，补丁 0202/0401–0404
-  已应用），与 1017 共用同一棵树，只读使用。
+- **运行时树就是仓库里的 `rootfs034`**（vLLM Ascend v0.34.0rc1-a3，已通过 `scripts/apply_patches.sh apply`
+  应用完整 `vllm-ascend` / `vllm` / `torch-npu` 补丁序列），与 1017 共用同一棵树，只读使用。
 
 ## 1. 部署文件清单
 
@@ -21,7 +21,7 @@
 |---|---|
 | `config/dsv41.local.env` | **端口 / API key / 拓扑 / 批次**（与 1017 共用，未改动） |
 | `config/dsv41-1214.env` | 本模型的：权重路径、served name、量化方式、容量、KV 池开关、环境补丁、HCCL 模式 |
-| `config/dsv41-1214.env` 尾部 | 2026-12-16 生产开关：`VLLM_ASCEND_V41_WARM_PREFILL_GRAPH=128` 与 `VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER=1`（终态实测即带这两项） |
+| `config/dsv41-1214.env` 尾部 | Round-2 / Round-3 / Round-3.1 生产开关：Warm/Cold Prefill FULL ACLGraph（≤2112）、F1 KV 融合、Fast `greedy_argmax`、Capture-time Static Kernel（`npugraph_ex=0 + static_kernel=1 + super_kernel=0`）、15 核 Decode 桶、`V41_ENCODER_CACHE_TOKENS=32768`、`NUM_GPU_BLOCKS_OVERRIDE=25985` 与 `0008` 快加载 |
 | `scripts/serve_1214.sh` | 显式入口：导出 `config/dsv41-1214.env` → `exec scripts/serve.sh`（`serve.sh` 默认已加载同一份配置） |
 | `scripts/serve_1017.sh` | 回滚入口：导出 1017 模型级覆盖并关闭 1214 默认 env 文件 → `exec scripts/serve.sh` |
 | `scripts/serve.sh` | 既有 v0.34.0rc1 启动栈（T1-C / T2 / P1 默认值 + 全量参数组装） |
@@ -119,7 +119,7 @@ python3 scripts/bench_dual.py --base-url http://127.0.0.1:8021 --prompt-repeat 1
 - `/v1/chat/completions` 返回 200，`reasoning` 与 `content` 均有内容（`tests/smoke_test.py` 打印 `[PASS]`）；
 - 启动日志确认 `QuantType.W8A8` 与期望拓扑（DP2 × TP8 / EP16）。
 
-冷启动约 **15–20 分钟**（冷读 728 GiB 权重 + 自研算子编译 + 37 桶图捕获），页缓存热后显著变快。
+首次开启 Capture-time Static Kernel 冷编译 63 张图约 **35–40 分钟**（并在本地 `DSV41_STATIC_KERNEL_WORKDIR` 生成约 136 MiB 的 `0008` 预装快照）；快照就绪后二次冷启仅需约 **6.4 分钟**（63 图捕获 **2,127 s → 64 s**）。若目标 rootfs 未安装 Static Kernel 补丁，`scripts/serve.sh` 预检守卫会自动安全回退 `DSV41_STATIC_KERNEL=0`。
 日志：`logs/serve_dsv41w8a8rc2-<时间>.log`。
 
 托管（可选）：

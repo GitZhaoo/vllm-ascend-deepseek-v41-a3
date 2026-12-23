@@ -1,13 +1,15 @@
 # vllm-ascend-deepseek-v41-a3
 
 **在单台 8×Ascend 910C（A3，16 die）上，用 vLLM Ascend `v0.34.0rc1` 原生部署 DeepSeek-V4.1-Flash-1214-W8A8
-（2026-12-15 起默认；1017-W8A8 保留为回滚基线）的可复现部署仓库。** 仓库只做部署与**已验证**的优化增量：
+（默认；1017-W8A8 保留为回滚基线）的可复现部署仓库。** 仓库只做部署与**已验证**的优化增量：
 启动 / 托管 / 诊断脚本、v0.34 补丁序列、自研 A3 AscendC 融合算子、外部 KV 池与 prefix router，
 以及全部实测数据与复现命令。它不是 vLLM / vLLM Ascend 的 fork。
 
-> **2026-12-14 稳定性修复（关闭 A3 多流 Engram 重叠）**：在保留 `DSV41_FUSED_MC2=3` 及 T1-C/T2/P1 全部优化的前提下，把 `DSV41_ENGRAM_OVERLAP` 默认值由 `1` 改为 `0`（对齐上游 `ascend_config.py` 在 A3 上的默认策略），消除 Layer 0 满核 `MegaMoE`（48/48 AIV + `SyncAll<true>()`）与 `_engram_prepare_stream` 上 TP=8 HCCL AIV `AllGather` 并发导致的跨流 AIV 核资源 AB-BA 死锁；完整定位与设备转储证据见 [2026-12-14 事故分析](docs/ops-incidents-2026-12-14.md)。
+> **2026-12-17 Round-3 / Round-3.1（Capture-time Static Kernel + 0008 快加载）**：修复 A3 原生 rootfs 下 Static Kernel 的 5 处根因并切换为捕获期静态核编译（`npugraph_ex=0 + static_kernel=1 + super_kernel=0`），叠加 Warm/Cold Prefill FULL ACLGraph（≤2112）、F1 KV 融合、NPU Fast `greedy_argmax` 与 A3 加固版 `0008` 预装快照快加载（二次冷启 40.6 min → **6.4 min**，63 图捕获 2,127 s → **64 s**）；单流 2K 达 **178–181 tok/s（22.4–22.6 ms/step）**，双前缀并发 `c=64` 达 **4,701–4,772 tok/s**。同步合入 `vllm-ec` encoder 缓存解耦、`vllm-ascend#21566` Engram 分块注册及 V4.1 文本图像占位符转义补丁。
 
-> **2026-12-15 起默认部署 1214-W8A8**：`scripts/serve.sh` 自动加载 `config/dsv41-1214.env`（权重、served name、容量、KV 池与环境补丁）；回滚 1017 用 `scripts/serve_1017.sh`，不改文件。详见[1214 部署方案](docs/deploy-1214.md)。
+> **2026-12-14 稳定性修复（关闭 A3 多流 Engram 重叠）**：在保留 `DSV41_FUSED_MC2=3` 及全部优化的前提下，把 `DSV41_ENGRAM_OVERLAP` 默认值设为 `0`（对齐上游 `ascend_config.py` 在 A3 上的默认策略），消除 Layer 0 满核 `MegaMoE`（48/48 AIV + `SyncAll<true>()`）与 `_engram_prepare_stream` 上 TP=8 HCCL AIV `AllGather` 并发导致的跨流 AIV 核资源 AB-BA 死锁；完整定位与设备转储证据见 [2026-12-14 事故分析](docs/ops-incidents-2026-12-14.md)。
+
+> **默认部署 1214-W8A8**：`scripts/serve.sh` 自动加载 `config/dsv41-1214.env`（权重、served name、容量、KV 池与环境补丁）；回滚 1017 用 `scripts/serve_1017.sh`，不改文件。详见[1214 部署方案](docs/deploy-1214.md)。
 
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
 ![Stack](https://img.shields.io/badge/vLLM_Ascend-v0.34.0rc1-orange.svg)
@@ -15,15 +17,16 @@
 ## 核心特性
 
 - **原生 rootfs 运行时**：OCI 层解包到宿主目录，Python / CANN / `LD_LIBRARY_PATH` 全部指向镜像内部，与宿主完全隔离；离线或旧 glibc 宿主可切 `DSV41_RUNTIME=docker`。
-- **DP2 × TP8 = EP16**：16 个 die 刚好用满；Model Runner V2、异步调度、`FULL_DECODE_ONLY` + 37 个图桶（含 6N 桶）、1M 上下文；DSpark `K=5` + 自适应验证，每步 `num_reqs × 6` 个 token 全部落在 ACL 图内。
-- **MegaMoE 共享专家融合**：`enable_fused_mc2=3` + `enable_shared_expert_dp=true`，把 384 个 routed experts 的 dispatch/combine 与共享专家合成一条 MoE 路径。
-- **自研 A3 算子**：`HcPre v8`（low-M 纯 AIV，48 核，128B L2 隔离）与 `HcPostAivFast`（分层 2D AIV）联合重编 `libcust_opmaster_rt2.0.so`，可一键回退。
+- **DP2 × TP8 = EP16**：16 个 die 刚好用满；Model Runner V2、异步调度、`FULL_DECODE_ONLY` + 15 核心 6N Decode 桶 + 13 Warm/Cold Prefill FULL 桶（≤2112）、1M 上下文；DSpark `K=5` + 自适应验证 + NPU Fast `greedy_argmax`。
+- **Capture-time Static Kernel + 0008 快加载**：启动捕获期锁步编译 35 Target + 28 DSpark 静态核并持久化本地预装快照（16-rank 全局共识校验 + 固定 `NUM_GPU_BLOCKS_OVERRIDE=25985`），规避运行期 Gloo 阻塞，二次重启 63 图捕获 **2,127 s → 64 s**。
+- **MegaMoE 与自研 / 融合算子**：`enable_fused_mc2=3` + `enable_shared_expert_dp=true`；F1 Triton 单核融合 `kv_norm + partial RoPE + SWA scatter`；自研 A3 纯 AIV 算子 `HcPre v8` 与 `HcPostAivFast`（联合重编 `libcust_opmaster_rt2.0.so`，支持黑名单保护与一键回退）。
+- **稳定性与协议加固**：Engram `aclrtHostRegisterV2` ≤5 GiB 分块注册（`#21566`，兼容新 HDK）、多模态 `encoder_cache_size` 解耦（`V41_ENCODER_CACHE_TOKENS=32768`）、V4.1 对话文本中字面图像占位符自动转义。
 - **外部 KV 池 + prefix router**：AscendStoreConnector + MemCache（`host_shm`）把 prefix cache 扩到宿主内存；`cost` 策略按“未命中 token + 排队 prefill + KV 饱和”选 rank。
 
-## 实测性能（v0.34.0rc1 + T2 + P1，默认部署 1214-W8A8）
+## 实测性能（v0.34.0rc1 + Round-3 / Round-3.1，默认部署 1214-W8A8）
 
-默认部署 `DeepSeek-V4.1-Flash-1214`（W8A8-Ascend，139 safetensors / 727.2 GiB）的实测读数；
-温度 0、流式输出，**不含首 token 等待**；每档 1 warmup + 3 发取中位。
+默认部署 `DeepSeek-V4.1-Flash-1214`（W8A8-Ascend，139 safetensors / 727.2 GiB）在单台 8×Ascend 910C（A3，16 die）上的实测读数；
+温度 0、流式输出，**不含首 token 等待**；每档 1 warmup + 3 发取中位（`temperature=0` 与基线逐字节一致）。
 
 ```bash
 for r in 13 52 104 200; do python3 scripts/bench_stream.py --base-url http://127.0.0.1:8022 --prompt-repeat $r --max-tokens 256 --warmup 1 --repeats 3 --spec-k 5; done
@@ -34,21 +37,23 @@ python3 scripts/bench_dual.py --base-url http://127.0.0.1:8021 --prompt-repeat 1
 
 | 输入 token | 单流 decode（tok/s） | TTFT | ms/step |
 |---:|---:|---:|---:|
-| ≈2.0K (r=13) | **166.95** | 77.2 ms | **24.30** |
-| ≈8.2K (r=52) | **159.53** | 93.6 ms | **24.35** |
-| ≈16.4K (r=104) | **154.36** | 134.0 ms | **24.14** |
-| ≈32.9K (r=200) | **148.96** | 192.3 ms | **24.06** |
+| ≈2.0K (r=13) | **178.20**（快加载复测 **180.60** / 峰 181.40） | **72.4 ms** | **22.62**（最低 22.38） |
+| ≈8.2K (r=52) | **175.53** | **81.7 ms** | **22.59** |
+| ≈16.4K (r=104) | **160.06** | **114.8 ms** | **22.60** |
+| ≈32.9K (r=200) | **154.51** | **182.5 ms** | **22.57** |
 
-**双前缀并发**（router `:8021`，A/B = 2,058 / 2,018 token）：
+冷启动 TTFT（`cached_tokens=0`，Cold Prefill FULL ACLGraph + Static Kernel）：**~512 tok = 87.2 ms**、**~1K tok = 118.7 ms**、**~2K tok = 189.2 ms**。
 
-| 并发 | 整机聚合（tok/s） | TTFT 中位 |
-|---:|---:|---:|
-| 2 | **294.6** | 75.3 ms |
-| 4 | **502.6** | 98.1 ms |
-| 8 | **920.1** | 155.3 ms |
-| 16 | **1,578.8** | 249.7 ms |
-| 32 | **2,722.9** | 257.5 ms |
-| 64 | **4,340.4** | 302.6 ms |
+**双前缀并发**（router `:8021`，A/B = 2,058 / 2,018 token，5 轮中位 `--strict`）：
+
+| 并发 | 整机聚合（tok/s） | 每请求 decode（tok/s） | TTFT 中位 |
+|---:|---:|---:|---:|
+| 2 | **320.5** | **169.8** | **86.0 ms** |
+| 4 | **561.5** | **148.4** | **85.4 ms** |
+| 8 | **1,046.3** | **140.3** | **112.2 ms** |
+| 16 | **1,731.8** | **119.5** | **150.9 ms** |
+| 32 | **2,965.7** | **104.1** | **234.8 ms** |
+| 64 | **4,701.1**（快加载复测 **4,772.0**） | **84.9** | **381.2 ms** |
 
 ## 快速开始
 
@@ -60,19 +65,21 @@ cp config/dsv41.env.example config/dsv41.local.env && $EDITOR config/dsv41.local
 # 2) 解包 v0.34.0rc1 rootfs（≈22 GB；按层校验 SHA-256，可续跑）
 bash scripts/setup_rootfs.sh --rootfs "$PWD/rootfs034" --tag v0.34.0rc1-a3
 
-# 3) 应用 v0.34 补丁序列 + 只读预检（verify 应报 6 个 gate 默认值为 1）
+# 3) 应用 v0.34 补丁序列（含 vllm / vllm-ascend / torch_npu 与 makeself 权限）+ 只读预检
 DSV41_ROOTFS="$PWD/rootfs034" bash scripts/apply_patches.sh apply
 DSV41_ROOTFS="$PWD/rootfs034" bash scripts/apply_patches.sh verify
 bash scripts/doctor.sh
 
-# 4) 起服、验收、压测
+# 4) 起服、验收、压测（首次 static_kernel 冷编约 40 min，后续 0008 快加载约 6.4 min）
 bash scripts/serve.sh            # = make serve；默认部署 1214-W8A8（自动加载 config/dsv41-1214.env）
 curl --noproxy '*' --fail http://127.0.0.1:8021/health
 python3 tests/smoke_test.py && python3 scripts/bench_stream.py --prompt-repeat 13 --repeats 3
 ```
 
 可选增强：DispatchV2 OPP 覆盖层：`bash scripts/build_dispatch_v2_fix.sh`（运行中即可做，约 40s，`serve.sh` 会自动接管
-`state/opp-dispatch-v2-fix/`）。托管与停止：`bash scripts/watchdog.sh start`（生产推荐，= `make watchdog-start`）、
+`state/opp-dispatch-v2-fix/`）；Round-4 可选小幅优化（eager 单流 QKV + TTFT CPU 快路径子集）见
+[`scripts/patches/optional/round4-eager-ttft/`](scripts/patches/optional/round4-eager-ttft/README.md)。
+托管与停止：`bash scripts/watchdog.sh start`（生产推荐，= `make watchdog-start`）、
 `STOP=1 bash scripts/serve.sh`（只停本部署 tag 的进程，= `make stop`）。
 
 自研算子是**可选项**（安装前须先停服，`build_hc_post_a3_opt.sh` 会联合编译 `HcPre v8` 与 `HcPostAivFast`）：
