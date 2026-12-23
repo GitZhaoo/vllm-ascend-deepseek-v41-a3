@@ -136,7 +136,11 @@ fi
 : "${DSV41_QUANTIZATION:=ascend}"               # ascend | deepseek_v4_fp8 | ...
 : "${DSV41_ENABLE_CPU_BINDING:=1}"
 : "${DSV41_NPUGRAPH_EX:=1}"                     # AOT graph exec (enable_npugraph_ex)
-: "${DSV41_STATIC_KERNEL:=0}"                   # AOT static kernel (enable_static_kernel)
+: "${DSV41_STATIC_KERNEL:=0}"                   # capture-time static kernel (set SUPER_KERNEL=0 on A3)
+: "${DSV41_SUPER_KERNEL:=0}"                    # A3 AclskOptimize 500001 hangs if inherited True from STATIC_KERNEL
+: "${DSV41_STATIC_KERNEL_WORKDIR:=}"            # local writable workdir for static_kernel outputs & install cache
+: "${DSV41_STATIC_KERNEL_FAST_RELOAD:=1}"       # 1 = enable 0008 preinstalled snapshot fast-reload (~0.7s)
+: "${DSV41_NUM_GPU_BLOCKS_OVERRIDE:=}"          # optional fixed KV block count to avoid +-1 block cache busting
 : "${DSV41_MULTISTREAM_SHARED_EXPERT:=0}"       # must be 0 when fused_mc2=3
 : "${DSV41_FUSED_MC2:=3}"                        # "" | 1 | 2 | 3 (MegaMoE)
 : "${DSV41_SHARED_EXPERT_DP:=true}"                 # "" | true | false
@@ -419,7 +423,7 @@ export ASCEND_OPP_PATH="${DSV41_ASCEND_OPP_PATH:-$CANN/opp}"
 export ASCEND_AICPU_PATH="$CANN"
 export LD_LIBRARY_PATH="${DSV41_HCCL_LIB_DIR:+$DSV41_HCCL_LIB_DIR:}$CANN/lib64:$CANN/lib64/plugin/opskernel:$CANN/lib64/plugin/nnengine:$CANN/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64:$RFS/usr/local/Ascend/driver/lib64:$RFS/usr/local/Ascend/driver/lib64/common:$RFS/usr/local/Ascend/driver/lib64/driver:$RFS/usr/local/lib:${LD_LIBRARY_PATH:-}"
 export PATH="$CANN/bin:$PYTHON_HOME_DIR/bin:${PATH:-}"
-export PYTHONPATH="$CANN/python/site-packages:$PYTHONPATH"
+export PYTHONPATH="$CANN/python/site-packages:$CANN/opp/built-in/op_impl/ai_core/tbe:$PYTHONPATH"
 
 # Environment probe:  DSV41_PROBE=1 bash scripts/serve.sh
 # Imports the stack with the exact serving environment (rootfs/container Python,
@@ -489,11 +493,24 @@ else
   LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41_LOADER_THREADS")
 fi
 
+# Static-kernel preflight guard: requires HcPost blacklist (vllm-ascend) and
+# op_compiler OPP env isolation (torch_npu) in target rootfs.
+if [ "$DSV41_STATIC_KERNEL" = "1" ]; then
+  _sk_va="$RFS/vllm-workspace/vllm-ascend/vllm_ascend/compilation/static_kernel.py"
+  _sk_tn=$(ls "$RFS"/usr/local/python*/lib/python*/site-packages/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py 2>/dev/null | head -n 1 || true)
+  if ! grep -q '"HcPost"' "$_sk_va" 2>/dev/null || [ -z "$_sk_tn" ] || ! grep -q '_sub_env\["ASCEND_OPP_PATH"\]' "$_sk_tn" 2>/dev/null; then
+    echo "[serve] ⚠ rootfs ($RFS) 未安装 A3 static_kernel 补丁（HcPost blacklist / OPP env），安全回退 DSV41_STATIC_KERNEL=0" >&2
+    DSV41_STATIC_KERNEL=0
+    DSV41_SUPER_KERNEL=0
+  fi
+  unset _sk_va _sk_tn
+fi
+
 # additional-config: assembled from switches so experiments stay declarative.
 ADD_FRAGS=()
 [ "$DSV41_ENABLE_CPU_BINDING" = "1" ] && ADD_FRAGS+=('"enable_cpu_binding":true')
-ADD_FRAGS+=("$(printf '"ascend_compilation_config":{"enable_npugraph_ex":%s,"enable_static_kernel":%s}' \
-  "$(dsv41_json_bool "$DSV41_NPUGRAPH_EX")" "$(dsv41_json_bool "$DSV41_STATIC_KERNEL")")")
+ADD_FRAGS+=("$(printf '"ascend_compilation_config":{"enable_npugraph_ex":%s,"enable_static_kernel":%s,"enable_super_kernel":%s}' \
+  "$(dsv41_json_bool "$DSV41_NPUGRAPH_EX")" "$(dsv41_json_bool "$DSV41_STATIC_KERNEL")" "$(dsv41_json_bool "$DSV41_SUPER_KERNEL")")")
 ADD_FRAGS+=("$(printf '"multistream_overlap_shared_expert":%s' "$(dsv41_json_bool "$DSV41_MULTISTREAM_SHARED_EXPERT")")")
 [ -n "$DSV41_FUSED_MC2" ]       && ADD_FRAGS+=("\"enable_fused_mc2\":$DSV41_FUSED_MC2")
 [ -n "$DSV41_SHARED_EXPERT_DP" ] && ADD_FRAGS+=("\"enable_shared_expert_dp\":$DSV41_SHARED_EXPERT_DP")
@@ -570,6 +587,13 @@ fi
 [ "$DSV41_ENABLE_PROMPT_TOKENS_DETAILS" = "1" ] && ARGS+=(--enable-prompt-tokens-details)
 [ "$DSV41_ASYNC_SCHEDULING" = "1" ] && ARGS+=(--async-scheduling)
 [ "$DSV41_NO_SWA_BOUNDED_REPLAY" = "1" ] && ARGS+=(--no-swa-bounded-replay)
+if [ -n "$DSV41_NUM_GPU_BLOCKS_OVERRIDE" ]; then
+  [[ "$DSV41_NUM_GPU_BLOCKS_OVERRIDE" =~ ^[1-9][0-9]*$ ]] || {
+    echo "[serve] ❌ DSV41_NUM_GPU_BLOCKS_OVERRIDE=$DSV41_NUM_GPU_BLOCKS_OVERRIDE 须为正整数" >&2
+    exit 2
+  }
+  ARGS+=(--num-gpu-blocks-override "$DSV41_NUM_GPU_BLOCKS_OVERRIDE")
+fi
 if [ -n "${DSV41_EXTRA_SERVE_ARGS// /}" ]; then
   # Deliberately simple word splitting: do not put spaces inside a value here.
   # shellcheck disable=SC2206
@@ -610,6 +634,22 @@ if [ "${ROUTER_RESTART:-0}" = "1" ]; then
   stop_router
   start_router
   exit 0
+fi
+
+if [ "$DSV41_STATIC_KERNEL" = "1" ]; then
+  if [ -z "$DSV41_STATIC_KERNEL_WORKDIR" ]; then
+    if [ -d /workspace ] && [ -w /workspace ]; then
+      DSV41_STATIC_KERNEL_WORKDIR=/workspace/static-kernel-work
+    else
+      DSV41_STATIC_KERNEL_WORKDIR="${DSV41_STATE_DIR:-$PROJ_ROOT/state}/static-kernel-work"
+    fi
+  fi
+  mkdir -p "$DSV41_STATIC_KERNEL_WORKDIR"
+  export VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD="${VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD:-$DSV41_STATIC_KERNEL_FAST_RELOAD}"
+  export VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR="${VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR:-$DSV41_STATIC_KERNEL_WORKDIR/static_kernel_install_cache}"
+  mkdir -p "$VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR"
+  echo "[serve] static_kernel_workdir=$DSV41_STATIC_KERNEL_WORKDIR fast_reload=$VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD install_cache=$VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR${DSV41_NUM_GPU_BLOCKS_OVERRIDE:+ num_gpu_blocks=$DSV41_NUM_GPU_BLOCKS_OVERRIDE}"
+  cd "$DSV41_STATIC_KERNEL_WORKDIR"
 fi
 
 if [ "${1:-}" = "run" ]; then

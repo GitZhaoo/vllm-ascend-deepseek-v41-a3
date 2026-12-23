@@ -1,0 +1,61 @@
+diff --git a/vllm/tokenizers/deepseek_v41.py b/vllm/tokenizers/deepseek_v41.py
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -18,12 +18,13 @@
+ from .protocol import TokenizerLike
+ 
+ 
+-def _reject_image_placeholder(text: Any) -> None:
+-    if isinstance(text, str) and IMAGE_PLACEHOLDER in text:
+-        raise ValueError(
+-            f"Message text contains image special token {IMAGE_PLACEHOLDER!r}; "
+-            "provide images as image content parts."
+-        )
++def _escape_text_image_placeholder(text: Any) -> Any:
++    # Treat the literal in logs and other text as ordinary text, not an image.
++    # Split the reserved token before inserting placeholders for real images.
++    if isinstance(text, str):
++        escaped = IMAGE_PLACEHOLDER[:1] + "\u200b" + IMAGE_PLACEHOLDER[1:]
++        return text.replace(IMAGE_PLACEHOLDER, escaped)
++    return text
+ 
+ 
+ def _normalize_messages(
+@@ -45,17 +46,21 @@
+             raise ValueError(f"Invalid role: {role}")
+         if "reasoning" in message:
+             message["reasoning_content"] = message["reasoning"]
+-        _reject_image_placeholder(message.get("reasoning_content"))
++        if "reasoning_content" in message:
++            message["reasoning_content"] = _escape_text_image_placeholder(
++                message["reasoning_content"]
++            )
+         content = message.get("content")
+         if isinstance(content, str):
+-            _reject_image_placeholder(content)
++            message["content"] = _escape_text_image_placeholder(content)
+         elif isinstance(content, list):
+             parts = []
+             for block in content:
+                 part_type = block.get("type")
+                 if part_type in ("text", "input_text", "output_text"):
+-                    _reject_image_placeholder(block.get("text"))
+-                    parts.append(block.get("text", ""))
++                    parts.append(
++                        _escape_text_image_placeholder(block.get("text", ""))
++                    )
+                 elif part_type in (
+                     "image_url",
+                     "input_image",
+@@ -68,8 +73,9 @@
+                 elif part_type == "tool_reference":
+                     # The system prompt already lists every tool, deferred
+                     # ones included, so the name is all the model needs.
+-                    _reject_image_placeholder(block.get("name"))
+-                    parts.append(block.get("name", ""))
++                    parts.append(
++                        _escape_text_image_placeholder(block.get("name", ""))
++                    )
+                 else:
+                     raise ValueError(
+                         "DeepSeek V4.1 supports text and image content only; "

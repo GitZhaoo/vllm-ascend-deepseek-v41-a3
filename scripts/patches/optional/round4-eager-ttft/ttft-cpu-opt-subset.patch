@@ -1,0 +1,70 @@
+--- a/vllm-workspace/vllm/vllm/renderers/base.py
++++ b/vllm-workspace/vllm/vllm/renderers/base.py
+@@ -4,6 +4,7 @@
+ import time
+ import weakref
+ from abc import ABC, abstractmethod
++from array import array
+ from collections.abc import Mapping, Sequence
+ from concurrent.futures import Executor, Future, ThreadPoolExecutor
+ from contextlib import ExitStack
+@@ -12,6 +13,7 @@
+ from threading import Lock
+ from typing import TYPE_CHECKING, Any, Generic, overload
+ 
++import numpy as np
+ from typing_extensions import TypeVar
+ 
+ from vllm.exceptions import VLLMValidationError
+@@ -74,6 +76,7 @@
+ 
+ logger = init_logger(__name__)
+ 
++_INTEGER_ARRAY_TYPECODES = frozenset("bBhHiIlLqQ")
+ 
+ _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
+ 
+@@ -461,8 +464,16 @@
+         if not token_ids:
+             return
+ 
+-        max_input_id = max(token_ids)
+-        min_input_id = min(token_ids)
++        if (
++            isinstance(token_ids, array)
++            and token_ids.typecode in _INTEGER_ARRAY_TYPECODES
++        ):
++            arr = np.frombuffer(token_ids, dtype=token_ids.typecode)
++            max_input_id = int(arr.max())
++            min_input_id = int(arr.min())
++        else:
++            max_input_id = max(token_ids)
++            min_input_id = min(token_ids)
+ 
+         # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
+         # self.model_config.get_vocab_size() is the model’s vocab size.
+--- a/vllm-workspace/vllm/vllm/v1/engine/detokenizer.py
++++ b/vllm-workspace/vllm/vllm/v1/engine/detokenizer.py
+@@ -22,6 +22,7 @@
+ 
+ # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
+ INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
++_DECODE_STREAM_PREFIX_WINDOW = 32
+ 
+ 
+ def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:
+@@ -194,8 +195,13 @@
+         # Look up DecodeStream on the module so backend patches (e.g. the
+         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
+         # are honored regardless of import order.
++        prompt_ids = request.prompt_token_ids
++        if prompt_ids is not None and len(prompt_ids) > _DECODE_STREAM_PREFIX_WINDOW:
++            prompt_ids = prompt_ids[-_DECODE_STREAM_PREFIX_WINDOW:]
++        if prompt_ids is not None and not isinstance(prompt_ids, list):
++            prompt_ids = list(prompt_ids)
+         self.stream = tokenizers.decoders.DecodeStream(
+-            ids=request.prompt_token_ids,
++            ids=prompt_ids,
+             skip_special_tokens=self.skip_special_tokens,
+         )
+ 

@@ -47,7 +47,9 @@ COMP_NAMES=()
 COMP_SRCS=()
 COMP_PATCH_DIRS=()
 
+CUSTOM_MODE=0
 if [ -n "${SRC:-}" ] || [ -n "${PATCH_DIR:-}" ]; then
+  CUSTOM_MODE=1
   COMP_NAMES=(custom)
   COMP_SRCS=("${SRC:-${DSV41_ROOTFS%/}/vllm-workspace/vllm-ascend}")
   COMP_PATCH_DIRS=("${PATCH_DIR:-$SELF_DIR/patches/vllm-ascend-v0.34}")
@@ -57,13 +59,20 @@ else
     "${DSV41_ROOTFS%/}/vllm-workspace/vllm-ascend"
     "${DSV41_ROOTFS%/}/vllm-workspace/vllm"
   )
-  # The repo ships exactly one series, v0.34.0rc1: the vllm-ascend v0.34
-  # performance patches plus the single vllm-0.34.0 input-safety patch. Both
-  # live next to this script, so no rootfs detection is needed.
+  # The repo ships one series, v0.34.0rc1: vllm-ascend v0.34, vllm 0.34.0,
+  # and (when site-packages is present) the torch_npu static-kernel OPP env patch.
   COMP_PATCH_DIRS=(
     "$SELF_DIR/patches/vllm-ascend-v0.34"
     "$SELF_DIR/patches/vllm-0.34.0"
   )
+  _tn_sp=$(ls -d "${DSV41_ROOTFS%/}"/usr/local/python*/lib/python*/site-packages 2>/dev/null | head -n 1 || true)
+  if [ -n "$_tn_sp" ] && [ -f "$_tn_sp/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py" ] \
+     && [ -f "$SELF_DIR/patches/torch-npu-v0.34/series.conf" ]; then
+    COMP_NAMES+=(torch-npu)
+    COMP_SRCS+=("$_tn_sp")
+    COMP_PATCH_DIRS+=("$SELF_DIR/patches/torch-npu-v0.34")
+  fi
+  unset _tn_sp
 fi
 # Current component (set by select_component).
 C_NAME=""
@@ -216,7 +225,10 @@ patch_state() {
   elif [ "$content" = "partial" ]; then
     echo conflict
   elif command -v patch >/dev/null 2>&1 \
-       && patch -p1 -R --dry-run --batch -d "$SRC" < "$PATCH_DIR/$f" >/dev/null 2>&1; then
+       && patch -p1 --forward --dry-run --batch -d "$SRC" < "$PATCH_DIR/$f" >/dev/null 2>&1; then
+    echo applicable
+  elif command -v patch >/dev/null 2>&1 \
+       && patch -p1 -R --force --dry-run --batch -d "$SRC" < "$PATCH_DIR/$f" >/dev/null 2>&1; then
     echo applied
   else
     echo unknown
@@ -304,6 +316,7 @@ component_ready() {
   case "$C_NAME" in
     vllm-ascend) [ -f "$SRC/vllm_ascend/envs.py" ] ;;
     vllm)        [ -f "$SRC/vllm/__init__.py" ] ;;
+    torch-npu)   [ -f "$SRC/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py" ] ;;
     *)           [ -d "$SRC" ] ;;
   esac
 }
@@ -343,6 +356,14 @@ apply_component() {
         echo "[apply]    排查: git -C \"$SRC\" apply --check \"$PATCH_DIR/$f\"" >&2
         exit 1
         ;;
+      torch-npu)
+        checked=$((checked + 1))
+        if ! grep -q '_sub_env\["ASCEND_OPP_PATH"\]' \
+             "$SRC/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py" 2>/dev/null; then
+          echo "[verify] ❌ torch-npu 0001 static_kernel OPP 路径隔离补丁未应用"
+          rc=1; ok=0
+        fi
+        ;;
     esac
   done
   if [ "$C_NAME" = "vllm-ascend" ]; then
@@ -358,6 +379,15 @@ apply_patches() {
     echo "[apply] === $C_NAME: $SRC"
     apply_component
   done
+  if [ "$CUSTOM_MODE" = "0" ]; then
+    local ms
+    for ms in "${DSV41_ROOTFS%/}"/usr/local/Ascend/cann*/aarch64-linux/tikcpp/ascendc_kernel_cmake/fwk_modules/util/makeself/makeself*.sh; do
+      if [ -f "$ms" ] && [ ! -x "$ms" ]; then
+        chmod +x "$ms"
+        echo "[apply] chmod +x $ms"
+      fi
+    done
+  fi
   echo "[apply] 完成。重启服务生效: bash scripts/watchdog.sh restart"
 }
 
@@ -403,6 +433,21 @@ revert_all() {
     select_component "$i"
     echo "[revert] $C_NAME: $SRC"
     if ! is_git_tree; then
+      if [ "$C_NAME" = "torch-npu" ] && command -v patch >/dev/null 2>&1; then
+        if [ "$force" != "--force" ]; then
+          echo "❌ 该操作会反向回滚 $C_NAME 补丁。确认请加 --force"
+          return 1
+        fi
+        while IFS= read -r f; do
+          [ -z "$f" ] && continue
+          if patch -p1 -R --force --dry-run --batch -d "$SRC" < "$PATCH_DIR/$f" >/dev/null 2>&1; then
+            patch -p1 -R --force --batch -d "$SRC" < "$PATCH_DIR/$f"
+          fi
+        done < <(patches | tac)
+        rm -rf "$MARKER_DIR"
+        echo "[revert] 完成"
+        continue
+      fi
       echo "[revert] ❌ $SRC 不是 git 工作树，无法自动回滚；请重新解包 rootfs" >&2
       return 1
     fi
@@ -425,7 +470,16 @@ revert_all() {
       echo "❌ 该操作会丢弃这些文件的本地改动。确认请加 --force"
       return 1
     fi
-    git -C "$SRC" checkout -- "${files[@]}"
+    local tracked=() untracked=()
+    for p in "${files[@]}"; do
+      if git -C "$SRC" ls-files --error-unmatch "$p" >/dev/null 2>&1; then
+        tracked+=("$p")
+      elif [ -e "$SRC/$p" ]; then
+        untracked+=("$SRC/$p")
+      fi
+    done
+    [ "${#tracked[@]}" -gt 0 ] && git -C "$SRC" checkout -- "${tracked[@]}"
+    [ "${#untracked[@]}" -gt 0 ] && rm -f "${untracked[@]}"
     rm -rf "$MARKER_DIR"
     echo "[revert] 完成"
   done
@@ -559,6 +613,23 @@ verify_patches() {
             echo "[verify] ❌ 0404 A3 异步 DeviceMetadata 补丁未应用"
             rc=1; ok=0
           fi
+          if ! grep -q 'VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER' \
+               "$SRC/vllm_ascend/attention/dsa_v41.py" 2>/dev/null \
+             || [ ! -f "$SRC/vllm_ascend/ops/triton/kv_norm_partial_rope_scatter.py" ]; then
+            echo "[verify] ❌ 0406 F1 KV norm+RoPE+scatter 融合补丁未应用"
+            rc=1; ok=0
+          fi
+          if ! grep -q 'MAX_HOST_REGISTER_BYTES' \
+               "$SRC/vllm_ascend/models/deepseek_v41/engram/npu.py" 2>/dev/null; then
+            echo "[verify] ❌ 0407 Engram 分块注册 (#21566) 补丁未应用"
+            rc=1; ok=0
+          fi
+          if ! grep -q 'try_fast_reload_static_kernels' \
+               "$SRC/vllm_ascend/compilation/static_kernel.py" 2>/dev/null \
+             || ! grep -q '"HcPost"' "$SRC/vllm_ascend/compilation/static_kernel.py" 2>/dev/null; then
+            echo "[verify] ❌ 0408 A3 Static Kernel 黑名单与 0008 快加载补丁未应用"
+            rc=1; ok=0
+          fi
         else
           verify_gates || rc=1
           if ! grep -q '_preempted_req_ids.discard(request.req_id)' \
@@ -573,7 +644,29 @@ verify_patches() {
         if [ "$(basename "$PATCH_DIR")" = "vllm-0.34.0" ]; then
           if ! grep -q 'expert_map = self._expert_map.detach().to("cpu")' \
                "$SRC/vllm/model_executor/layers/fused_moe/expert_map_manager.py" 2>/dev/null; then
-            echo "[verify] ❌ expert-map 日志 CPU 化补丁未应用（NPU torch.where(cond) 不可用）"
+            echo "[verify] ❌ 0001 expert-map 日志 CPU 化补丁未应用（NPU torch.where(cond) 不可用）"
+            rc=1; ok=0
+          fi
+          if ! grep -q 'def _escape_text_image_placeholder' \
+               "$SRC/vllm/tokenizers/deepseek_v41.py" 2>/dev/null; then
+            echo "[verify] ❌ 0002 V4.1 文本图像占位符转义补丁未应用"
+            rc=1; ok=0
+          fi
+          if ! grep -q 'VLLM_ASCEND_V41_COLD_PREFILL_GRAPH' \
+               "$SRC/vllm/v1/worker/gpu/model_runner.py" 2>/dev/null \
+             || ! grep -q 'VLLM_ASCEND_V41_WARM_PREFILL_BUCKETS' \
+               "$SRC/vllm/v1/worker/gpu/cudagraph_utils.py" 2>/dev/null; then
+            echo "[verify] ❌ 0003 Warm/Cold Prefill FULL ACLGraph 补丁未应用"
+            rc=1; ok=0
+          fi
+          if ! grep -q 'VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX' \
+               "$SRC/vllm/v1/worker/gpu/sample/greedy_argmax.py" 2>/dev/null; then
+            echo "[verify] ❌ 0004 NPU fast greedy_argmax 补丁未应用"
+            rc=1; ok=0
+          fi
+          if ! grep -q 'V41_ENCODER_CACHE_TOKENS' \
+               "$SRC/vllm/config/scheduler.py" 2>/dev/null; then
+            echo "[verify] ❌ 0005 encoder_cache_size 解耦补丁未应用"
             rc=1; ok=0
           fi
           continue

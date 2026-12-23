@@ -1,0 +1,11 @@
+--- a/vllm-workspace/vllm-ascend/vllm_ascend/attention/dsa_v41.py
++++ b/vllm-workspace/vllm-ascend/vllm_ascend/attention/dsa_v41.py
+@@ -502,7 +502,7 @@
+             if hidden_states.shape[0]
+             else (None, None)
+         )
+-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
++        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap and torch.npu.is_current_stream_capturing():
+             q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+         else:
+             if hidden_states.shape[0]:

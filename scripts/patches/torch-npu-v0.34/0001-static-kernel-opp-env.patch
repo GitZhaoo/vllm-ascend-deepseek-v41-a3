@@ -1,0 +1,15 @@
+diff --git a/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py b/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py
+--- a/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py
++++ b/torch_npu/dynamo/npugraph_ex/_acl_concrete_graph/static_kernel.py
+@@ -582,7 +582,10 @@
+         if is_gte:
+             cmd.extend(["-f", "true"])
+         logger.debug(f"{prefix}the cmd is {cmd}")
+-        res = subprocess.run(cmd, check=True, capture_output=not is_gte, text=True)
++        _sub_env = os.environ.copy()
++        if _sub_env.get("ASCEND_HOME_PATH"):
++            _sub_env["ASCEND_OPP_PATH"] = os.path.join(_sub_env["ASCEND_HOME_PATH"], "opp")
++        res = subprocess.run(cmd, check=True, capture_output=not is_gte, text=True, env=_sub_env)
+         logger.debug(f"{prefix}execute op_compiler, msg: {res.stdout}\n{res.stderr}")
+         return True
+     except subprocess.CalledProcessError as e:

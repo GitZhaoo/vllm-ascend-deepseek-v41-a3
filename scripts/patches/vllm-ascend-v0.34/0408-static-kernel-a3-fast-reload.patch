@@ -1,0 +1,373 @@
+diff --git a/vllm_ascend/compilation/static_kernel.py b/vllm_ascend/compilation/static_kernel.py
+index 9d24bbd..09d5b61 100644
+--- a/vllm_ascend/compilation/static_kernel.py
++++ b/vllm_ascend/compilation/static_kernel.py
+@@ -2,10 +2,15 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+ 
+ import atexit
++import hashlib
++import json
+ import logging
+ import os
++import shutil
+ import signal
++import time
+ from collections.abc import Callable
++from pathlib import Path
+ 
+ import torch
+ from vllm import envs
+@@ -13,7 +18,7 @@ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.distributed.parallel_state import get_node_count
+ 
+-from vllm_ascend.ascend_config import AscendCompilationConfig
++from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -25,8 +30,39 @@ STATIC_KERNEL_BLACKLIST = (
+     "TransposeQuantBatchMatMul",  # dsv4 950
+     "QuantLightningIndexer",  # glm5.2 950
+     "PoolKeyIndexer",  # glm5.3-flash
++    "HcPre",  # dsv41 A3 custom HcPre v8 binary/tiling mismatch
++    "HcPost",  # dsv41 A3 custom HcPostAivFast binary/tiling mismatch (UB OOB 0x31)
+ )
+ 
++_A3_FINGERPRINT_ENV_KEYS = (
++    "HCCL_OP_EXPANSION_MODE",
++    "VLLM_ASCEND_V41_WARM_PREFILL_GRAPH",
++    "VLLM_ASCEND_V41_COLD_PREFILL_GRAPH",
++    "VLLM_ASCEND_V41_WARM_PREFILL_BUCKETS",
++    "VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER",
++    "VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX",
++    "VLLM_ASCEND_V41_LIMIT_CORE_AUX_AIV",
++    "VLLM_ASCEND_V41_LIMIT_CORE_MAIN_AIV",
++    "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING",
++    "VLLM_ASCEND_V41_QNORM_FUSE",
++    "VLLM_ASCEND_V41_QLI_NO_CANDIDATE",
++    "VLLM_ASCEND_V41_ENGRAM_WKV_TP",
++    "VLLM_ASCEND_V41_O_PROJ_2D",
++    "VLLM_ASCEND_ROPE_INDEX_SELECT",
++    "VLLM_ASCEND_V41_MOE_MASK_RANGE",
++)
++
++_fast_reloaded_install_path: Path | None = None
++_last_consensus_same_fp: bool = True
++
++
++def _get_effective_blacklist() -> list[str]:
++    blacklist = list(STATIC_KERNEL_BLACKLIST)
++    extra_bl = os.environ.get("VLLM_ASCEND_STATIC_KERNEL_BLACKLIST", "")
++    if extra_bl:
++        blacklist.extend(x.strip() for x in extra_bl.split(",") if x.strip())
++    return sorted(set(blacklist))
++
+ 
+ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:
+     if capture:
+@@ -64,10 +100,257 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
+ 
+     from npugraph_ex._acl_concrete_graph.static_kernel import _set_static_kernel_blacklist
+ 
+-    _set_static_kernel_blacklist(list(STATIC_KERNEL_BLACKLIST))
++    _set_static_kernel_blacklist(_get_effective_blacklist())
++
++
++def _is_fast_reload_enabled() -> bool:
++    return os.environ.get("VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD", "1") != "0" and not envs.VLLM_DISABLE_COMPILE_CACHE
++
++
++def _get_install_cache_root() -> Path:
++    return Path(
++        os.environ.get(
++            "VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR",
++            "/workspace/static_kernel_install_cache",
++        )
++    )
++
++
++def _build_snapshot_metadata(vllm_config: VllmConfig, *, num_gpu_blocks: int | None = None) -> dict:
++    import torch_npu
++
++    ascend_cfg = get_ascend_config()
++    ascend_comp = ascend_cfg.ascend_compilation_config
++    model_cfg = vllm_config.model_config
++    parallel_cfg = vllm_config.parallel_config
++    cache_cfg = vllm_config.cache_config
++    comp_cfg = vllm_config.compilation_config
++    spec_cfg = vllm_config.speculative_config
++    sched_cfg = vllm_config.scheduler_config
++
++    resolved_blocks = (
++        num_gpu_blocks
++        if num_gpu_blocks is not None
++        else (
++            cache_cfg.num_gpu_blocks
++            if cache_cfg.num_gpu_blocks is not None
++            else getattr(cache_cfg, "num_gpu_blocks_override", None)
++        )
++    )
++
++    meta = {
++        "schema_version": 2,
++        "cann_version": str(torch_npu.npu.utils.get_cann_version()),
++        "device_name": str(torch_npu.npu.get_device_name()),
++        "deterministic": bool(torch.are_deterministic_algorithms_enabled()),
++        "deterministic_level": int(torch_npu.npu._get_deterministic_level()),
++        "enable_npugraph_ex": bool(ascend_comp.enable_npugraph_ex),
++        "enable_super_kernel": bool(ascend_comp.enable_super_kernel),
++        "blacklist": _get_effective_blacklist(),
++        "model": str(model_cfg.model),
++        "dtype": str(model_cfg.dtype),
++        "quantization": str(model_cfg.quantization),
++        "dp": int(parallel_cfg.data_parallel_size),
++        "tp": int(parallel_cfg.tensor_parallel_size),
++        "ep": bool(parallel_cfg.enable_expert_parallel),
++        "pp": int(parallel_cfg.pipeline_parallel_size),
++        "block_size": int(cache_cfg.block_size),
++        "num_gpu_blocks": int(resolved_blocks) if resolved_blocks is not None else None,
++        "cudagraph_mode": str(comp_cfg.cudagraph_mode),
++        "prefill_sizes": list(comp_cfg.prefill_cudagraph_capture_token_sizes or []),
++        "decode_sizes": list(comp_cfg.decode_cudagraph_capture_request_sizes or []),
++        "cudagraph_capture_sizes": list(comp_cfg.cudagraph_capture_sizes or []),
++        "spec_method": spec_cfg.method if spec_cfg is not None else None,
++        "num_spec_tokens": int(spec_cfg.num_speculative_tokens) if spec_cfg is not None else 0,
++        "max_num_batched_tokens": int(sched_cfg.max_num_batched_tokens),
++        "max_num_seqs": int(sched_cfg.max_num_seqs),
++        "weight_nz_mode": getattr(ascend_cfg, "weight_nz_mode", None),
++        "enable_fused_mc2": getattr(ascend_cfg, "enable_fused_mc2", None),
++        "enable_flashcomm1": getattr(ascend_cfg, "enable_flashcomm1", None),
++        "enable_shared_expert_dp": getattr(ascend_cfg, "enable_shared_expert_dp", None),
++        "multistream_overlap_shared_expert": getattr(ascend_cfg, "multistream_overlap_shared_expert", None),
++    }
++    for key in _A3_FINGERPRINT_ENV_KEYS:
++        short = key.removeprefix("VLLM_ASCEND_").lower()
++        meta[short] = os.environ.get(key, "")
++    return meta
++
++
++def _compute_snapshot_fingerprint(vllm_config: VllmConfig, *, num_gpu_blocks: int | None = None) -> tuple[str, dict]:
++    meta = _build_snapshot_metadata(vllm_config, num_gpu_blocks=num_gpu_blocks)
++    canonical = json.dumps(meta, sort_keys=True, separators=(",", ":"))
++    fp = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
++    return fp, meta
++
++
++def _consensus_device() -> torch.device:
++    if torch.distributed.get_backend() == "gloo":
++        return torch.device("cpu")
++    return torch.device("npu", torch.npu.current_device())
++
++
++def _world_consensus_ready_and_fp(local_ready: bool, fp: str) -> tuple[bool, bool]:
++    if not (
++        torch.distributed.is_available()
++        and torch.distributed.is_initialized()
++        and torch.distributed.get_world_size() > 1
++    ):
++        return local_ready, True
++
++    fp_hex = (fp or ("0" * 24)).ljust(24, "0")[:24]
++    chunks = [int(fp_hex[i : i + 6], 16) for i in range(0, 24, 6)]
++    dev = _consensus_device()
++    vec_min = torch.tensor([1 if local_ready else 0, *chunks], dtype=torch.int32, device=dev)
++    vec_max = vec_min.clone()
++    torch.distributed.all_reduce(vec_min, op=torch.distributed.ReduceOp.MIN)
++    torch.distributed.all_reduce(vec_max, op=torch.distributed.ReduceOp.MAX)
++    min_vals = vec_min.tolist()
++    max_vals = vec_max.tolist()
++    all_ready = min_vals[0] == 1
++    all_same_fp = min_vals[1:] == max_vals[1:]
++    return all_ready, all_same_fp
++
++
++def _world_consensus_all_ok(local_ok: bool) -> bool:
++    if not (
++        torch.distributed.is_available()
++        and torch.distributed.is_initialized()
++        and torch.distributed.get_world_size() > 1
++    ):
++        return local_ok
++
++    dev = _consensus_device()
++    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=dev)
++    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
++    return int(flag.item()) == 1
++
++
++def try_fast_reload_static_kernels(vllm_config: VllmConfig, *, num_gpu_blocks: int | None = None) -> bool:
++    global _fast_reloaded_install_path, _last_consensus_same_fp
++    _last_consensus_same_fp = True
++    if not _is_fast_reload_enabled():
++        return False
++
++    fp = "0" * 24
++    snap_dir: Path | None = None
++    local_ready = False
++    try:
++        fp, _ = _compute_snapshot_fingerprint(vllm_config, num_gpu_blocks=num_gpu_blocks)
++        snap_dir = _get_install_cache_root() / f"sk_{fp}"
++        local_ready = (snap_dir / ".complete").is_file() and (
++            snap_dir / "static_kernel" / "ai_core" / "config.ini"
++        ).is_file()
++    except Exception as e:
++        logger.warning("[static_kernel fast-reload] Failed to probe snapshot, falling back to normal flow: %s", e)
++
++    try:
++        all_ready, all_same_fp = _world_consensus_ready_and_fp(local_ready, fp)
++    except Exception as e:
++        logger.warning("[static_kernel fast-reload] World consensus check failed, falling back to normal flow: %s", e)
++        _last_consensus_same_fp = False
++        return False
++
++    _last_consensus_same_fp = all_same_fp
++    if not all_same_fp:
++        logger.warning(
++            "[static_kernel fast-reload] Fingerprint mismatch across DP/TP ranks (local fp=%s num_gpu_blocks=%s); "
++            "skipping fast-reload and snapshot save to avoid multi-card barrier deadlock "
++            "(pin --num-gpu-blocks-override for deterministic cache hits)",
++            fp,
++            num_gpu_blocks,
++        )
++        return False
++
++    if not all_ready or snap_dir is None:
++        return False
++
++    local_ok = False
++    elapsed = 0.0
++    try:
++        import torch_npu
++
++        t0 = time.monotonic()
++        torch_npu.npu._aclnn_reselect_static_kernel_with_path(str(snap_dir))
++        elapsed = time.monotonic() - t0
++        local_ok = True
++    except Exception as e:
++        logger.warning("[static_kernel fast-reload] Failed to reload snapshot, falling back to normal flow: %s", e)
++
++    try:
++        if not _world_consensus_all_ok(local_ok):
++            _fast_reloaded_install_path = None
++            logger.warning(
++                "[static_kernel fast-reload] At least one rank failed snapshot reload; all ranks falling back"
++            )
++            return False
++    except Exception as e:
++        _fast_reloaded_install_path = None
++        logger.warning("[static_kernel fast-reload] Post-reload consensus failed: %s", e)
++        return False
++
++    _fast_reloaded_install_path = snap_dir
++    logger.info(
++        "[static_kernel fast-reload] Loaded preinstalled static kernels from %s in %.2fs "
++        "(skipping per-bucket compile/install)",
++        snap_dir,
++        elapsed,
++    )
++    return True
++
++
++def save_static_kernel_snapshot(vllm_config: VllmConfig, *, num_gpu_blocks: int | None = None) -> None:
++    if _fast_reloaded_install_path is not None or not _is_fast_reload_enabled() or not _last_consensus_same_fp:
++        return
++    tmp_dir: Path | None = None
++    try:
++        from npugraph_ex._acl_concrete_graph import static_kernel as sk_mod
++
++        if not (
++            sk_mod._use_process_isolation
++            and sk_mod._owns_install_path == os.getpid()
++            and sk_mod._current_install_path is not None
++        ):
++            return
++        src = Path(sk_mod._current_install_path)
++        if not (src / "static_kernel" / "ai_core" / "config.ini").is_file():
++            return
++
++        t0 = time.monotonic()
++        fp, meta = _compute_snapshot_fingerprint(vllm_config, num_gpu_blocks=num_gpu_blocks)
++        cache_root = _get_install_cache_root()
++        cache_root.mkdir(parents=True, exist_ok=True)
++        snap_dir = cache_root / f"sk_{fp}"
++        if (snap_dir / ".complete").is_file():
++            return
++
++        tmp_dir = cache_root / f".tmp_sk_{fp}_{os.getpid()}"
++        if tmp_dir.exists():
++            shutil.rmtree(tmp_dir, ignore_errors=True)
++        shutil.copytree(src, tmp_dir)
++        (tmp_dir / "manifest.json").write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n", encoding="utf-8")
++        (tmp_dir / ".complete").write_text("ok\n", encoding="utf-8")
++
++        if (snap_dir / ".complete").is_file():
++            shutil.rmtree(tmp_dir, ignore_errors=True)
++            return
++        if snap_dir.exists():
++            shutil.rmtree(snap_dir, ignore_errors=True)
++        tmp_dir.rename(snap_dir)
++        tmp_dir = None
++        elapsed = time.monotonic() - t0
++        logger.info("[static_kernel fast-reload] Saved preinstalled snapshot to %s in %.2fs", snap_dir, elapsed)
++    except Exception as e:
++        logger.warning("[static_kernel fast-reload] Failed to save snapshot: %s", e)
++        if tmp_dir is not None and tmp_dir.exists():
++            shutil.rmtree(tmp_dir, ignore_errors=True)
+ 
+ 
+ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
++    if _fast_reloaded_install_path is not None:
++        forward_fn(CUDAGraphMode.NONE)
++        torch.npu.synchronize()
++        return
++
+     from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
+ 
+     options = {
+@@ -93,6 +376,11 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config:
+ 
+ def release_static_kernels() -> None:
+     """Release installed kernels after all participating workers have released their graphs."""
++    global _fast_reloaded_install_path
++    if _fast_reloaded_install_path is not None:
++        _fast_reloaded_install_path = None
++        return
++
+     from npugraph_ex._acl_concrete_graph.static_kernel import uninstall_static_kernel
+ 
+     uninstall_static_kernel()
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index f6f13f2..43d2471 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -84,7 +84,12 @@ import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers
+ import vllm_ascend.envs as envs_ascend
+ from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+ from vllm_ascend.batch_invariant import init_batch_invariance
+-from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
++from vllm_ascend.compilation.static_kernel import (
++    initialize_static_kernel_runtime,
++    release_static_kernels,
++    save_static_kernel_snapshot,
++    try_fast_reload_static_kernels,
++)
+ from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
+ from vllm_ascend.core.kv_cache_placement import (
+     KVPPPhysicalCachePlan,
+@@ -1098,7 +1103,14 @@ class NPUWorker(GPUWorker):
+ 
+         npugraph_memory_bytes = 0
+         if not self.model_config.enforce_eager:
++            kv_cache_cfg = getattr(self.model_runner, "kv_cache_config", None)
++            actual_num_blocks = getattr(kv_cache_cfg, "num_blocks", None)
++            fast_reloaded = False
++            if getattr(self, "_static_kernel_runtime_initialized", False):
++                fast_reloaded = try_fast_reload_static_kernels(self.vllm_config, num_gpu_blocks=actual_num_blocks)
+             npugraph_memory_bytes = self.model_runner.capture_model()
++            if getattr(self, "_static_kernel_runtime_initialized", False) and not fast_reloaded:
++                save_static_kernel_snapshot(self.vllm_config, num_gpu_blocks=actual_num_blocks)
+ 
+         # Suggest an optimal --kv-cache-memory value for future runs.
+         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not

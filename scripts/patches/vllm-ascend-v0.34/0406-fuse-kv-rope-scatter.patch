@@ -1,0 +1,390 @@
+diff --git a/vllm_ascend/ops/triton/kv_norm_partial_rope_scatter.py b/vllm_ascend/ops/triton/kv_norm_partial_rope_scatter.py
+new file mode 100644
+--- /dev/null
++++ b/vllm_ascend/ops/triton/kv_norm_partial_rope_scatter.py
+@@ -0,0 +1,325 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Fused V4.1 KV write chain: RMSNorm + interleave partial RoPE + SWA scatter.
++
++Replaces the three-launch sequence in dsa_v41.py:651-654 (and the same
++pattern in dspark._project_shared_kv / _store_standard_swa_kv):
++
++    kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
++    self._apply_rotary(attn, kv, cos, sin)
++    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
++
++with one Ascend Triton launch.  The kernel reproduces the split-op rounding
++contract exactly:
++
++  1. load [T, HEAD_DIM] bf16, FP32 mean-square with eps (rms_norm_eps=1e-20)
++  2. multiply the learned RMSNorm weight in FP32 and round to the kv dtype
++  3. optional interleave partial RoPE on the tail [nope_head_dim, head_dim)
++     using the full interleaved FP32 cos/sin table, rounded back to kv dtype
++  4. scatter the [T, 2] metadata coordinates into the 4-D SWA cache plane
++
++Cache views may be non-contiguous slices of a larger hybrid allocation, so the
++logical page/row strides are passed explicitly (cache.stride(0), cache.stride(1)).
++Rows whose coordinate pair is [-1, -1] (or any negative component) are skipped
++without reading or writing.  Gate: VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER=1.
++
++Rotary semantics (device_op.apply_partial_rotary_inplace, rotary_mode="interleave"):
++  interleaved tables: cos[2i] == cos[2i+1] == cos(theta_i), sin likewise
++  a = x[2i], b = x[2i+1]
++  forward: a' = a*cos - b*sin ; b' = b*cos + a*sin
++  inverse (negate_sin): a' = a*cos + b*sin ; b' = b*cos - a*sin
++"""
++
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++from vllm.model_executor.warmup.jit_warmup import kernel_launcher
++from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
++from vllm.triton_utils import tl, triton
++
++from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
++from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
++
++HEAD_DIM = 512
++ROPE_DIM = 64
++
++
++@triton.jit(do_not_specialize=["num_tokens", "num_pages"])
++def _kv_norm_partial_rope_scatter_kernel(
++    kv_ptr,
++    kv_row_stride,
++    kv_col_stride,
++    weight_ptr,
++    cache_ptr,
++    cache_page_stride,
++    cache_row_stride,
++    slot_mapping_ptr,
++    slot_row_stride,
++    slot_col_stride,
++    cos_ptr,
++    cos_row_stride,
++    sin_ptr,
++    sin_row_stride,
++    num_tokens,
++    num_pages,
++    PAGE_SIZE: tl.constexpr,
++    EPS: tl.constexpr,
++    SIN_SCALE: tl.constexpr,
++    HALF_DIM: tl.constexpr,
++    HALF_ROPE: tl.constexpr,
++    ROPE_PAIR_BASE: tl.constexpr,
++):
++    """One pass over [T, 2*HALF_DIM] KV rows.
++
++    ``SIN_SCALE`` is +1 for forward RoPE and -1 for inverse RoPE; it is folded
++    into the sine table load to reproduce the ``negate_sin`` hardware contract.
++    """
++    pid = tl.program_id(0).to(tl.int64)
++    nprog = tl.num_programs(0).to(tl.int64)
++    pair = tl.arange(0, HALF_DIM)
++    pair_cols = 2 * pair[:, None] + tl.arange(0, 2)[None, :]
++    rope_pair = pair >= ROPE_PAIR_BASE
++    cos_cols = tl.where(rope_pair, 2 * (pair - ROPE_PAIR_BASE), 0)
++
++    weight_pair = tl.load(weight_ptr + pair_cols).to(tl.float32)
++    w_even, w_odd = tl.split(weight_pair)
++
++    for row in tl.range(pid, num_tokens, nprog):
++        page = tl.load(slot_mapping_ptr + row * slot_row_stride).to(tl.int64)
++        offset = tl.load(slot_mapping_ptr + row * slot_row_stride + slot_col_stride).to(tl.int64)
++        valid = (page >= 0) & (offset >= 0) & (page < num_pages) & (offset < PAGE_SIZE)
++        if valid:
++            x_pair = tl.load(
++                kv_ptr + row * kv_row_stride + pair_cols * kv_col_stride
++            ).to(tl.float32)
++            x_even, x_odd = tl.split(x_pair)
++            mean_sq = tl.sum(x_even * x_even + x_odd * x_odd, axis=0) / (2 * HALF_DIM)
++            inv_rms = tl.rsqrt(mean_sq + EPS)
++            # Match kv_norm(): FP32 accumulate, weight multiply, round to kv dtype.
++            n_even = (x_even * inv_rms * w_even).to(kv_ptr.dtype.element_ty).to(tl.float32)
++            n_odd = (x_odd * inv_rms * w_odd).to(kv_ptr.dtype.element_ty).to(tl.float32)
++            cos_v = tl.load(
++                cos_ptr + row * cos_row_stride + cos_cols, mask=rope_pair, other=0
++            ).to(tl.float32)
++            sin_v = (
++                tl.load(
++                    sin_ptr + row * sin_row_stride + cos_cols, mask=rope_pair, other=0
++                ).to(tl.float32)
++                * SIN_SCALE
++            )
++            o_even = tl.where(rope_pair, n_even * cos_v - n_odd * sin_v, n_even)
++            o_odd = tl.where(rope_pair, n_odd * cos_v + n_even * sin_v, n_odd)
++            # Match apply_partial_rotary_inplace -> scatter_cache_sk casts.
++            o_even = o_even.to(kv_ptr.dtype.element_ty).to(cache_ptr.dtype.element_ty)
++            o_odd = o_odd.to(kv_ptr.dtype.element_ty).to(cache_ptr.dtype.element_ty)
++            out_pair = tl.join(o_even, o_odd)
++            dst = cache_ptr + page * cache_page_stride + offset * cache_row_stride + pair_cols
++            tl.store(dst, out_pair)
++
++
++class KVCacheNormPartialRopeScatterKernel(AscendTritonJitKernel["KVCacheNormPartialRopeScatterKernel.CompileKey"]):
++    kernel = _kv_norm_partial_rope_scatter_kernel
++
++    @dataclass(frozen=True)
++    class CompileKey:
++        dtype: torch.dtype
++        page_size: int
++        negate_sin: bool
++
++    def dispatch(
++        self,
++        *,
++        dtype: torch.dtype,
++        page_size: int,
++        negate_sin: bool,
++    ) -> "KVCacheNormPartialRopeScatterKernel.CompileKey":
++        return self.CompileKey(dtype=dtype, page_size=page_size, negate_sin=negate_sin)
++
++    def get_warmup_keys(self, vllm_config: Any) -> list:
++        text_config = vllm_config.model_config.hf_text_config
++        head_dim = int(getattr(text_config, "head_dim", HEAD_DIM))
++        rope_dim = int(getattr(text_config, "qk_rope_head_dim", ROPE_DIM))
++        if head_dim != HEAD_DIM or rope_dim != ROPE_DIM:
++            return []
++        cache_cfg = getattr(vllm_config, "cache_config", None)
++        page_size = int(getattr(cache_cfg, "block_size", 128) or 128)
++        return self._trace_dispatch(self.dispatch)(
++            dtype=vllm_config.model_config.dtype,
++            page_size=page_size,
++            negate_sin=(False, True),
++        )
++
++    def warmup_inputs(self, compile_key: "CompileKey") -> dict[str, Any]:
++        page_size = compile_key.page_size
++        head_dim = HEAD_DIM
++        return dict(
++            kv=TritonWarmupTensor(
++                compile_key.dtype, shape=(1, head_dim), strides=(head_dim, 1)
++            ),
++            weight=TritonWarmupTensor(compile_key.dtype, shape=(head_dim,), strides=(1,)),
++            cache=TritonWarmupTensor(
++                compile_key.dtype,
++                shape=(1, page_size, 1, head_dim),
++                strides=(page_size * head_dim, head_dim, head_dim, 1),
++            ),
++            slot_mapping=TritonWarmupTensor(torch.int32, shape=(1, 2), strides=(2, 1)),
++            cos=TritonWarmupTensor(
++                torch.float32,
++                shape=(1, 1, 1, ROPE_DIM),
++                strides=(ROPE_DIM, ROPE_DIM, ROPE_DIM, 1),
++            ),
++            sin=TritonWarmupTensor(
++                torch.float32,
++                shape=(1, 1, 1, ROPE_DIM),
++                strides=(ROPE_DIM, ROPE_DIM, ROPE_DIM, 1),
++            ),
++            num_tokens=1,
++            num_pages=1,
++            PAGE_SIZE=page_size,
++            EPS=1e-20,
++            SIN_SCALE=(-1.0 if compile_key.negate_sin else 1.0),
++            HALF_DIM=HEAD_DIM // 2,
++            HALF_ROPE=ROPE_DIM // 2,
++            ROPE_PAIR_BASE=(HEAD_DIM - ROPE_DIM) // 2,
++            grid_size=1,
++        )
++
++    @kernel_launcher
++    def __call__(
++        self,
++        kv: torch.Tensor,
++        weight: torch.Tensor,
++        cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        cos: torch.Tensor,
++        sin: torch.Tensor,
++        *,
++        num_tokens: int,
++        num_pages: int,
++        PAGE_SIZE: int,
++        EPS: float,
++        SIN_SCALE: float,
++        HALF_DIM: int,
++        HALF_ROPE: int,
++        ROPE_PAIR_BASE: int,
++        grid_size: int,
++    ) -> LaunchSpec:
++        return (grid_size,), dict(
++            kv_row_stride=kv.stride(0),
++            kv_col_stride=kv.stride(1),
++            cache_page_stride=cache.stride(0),
++            cache_row_stride=cache.stride(1),
++            slot_row_stride=slot_mapping.stride(0),
++            slot_col_stride=slot_mapping.stride(1),
++            cos_row_stride=cos.stride(0),
++            sin_row_stride=sin.stride(0),
++        )
++
++
++_KV_NORM_PARTIAL_ROPE_SCATTER_KERNEL = KVCacheNormPartialRopeScatterKernel()
++
++
++def supports_kv_norm_partial_rope_scatter(
++    kv: torch.Tensor,
++    weight: torch.Tensor,
++    cache: torch.Tensor,
++    slot_mapping: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    nope_head_dim: int,
++    head_dim: int,
++) -> bool:
++    """Metadata-only eligibility check; never reads device tensor contents."""
++    rope_dim = head_dim - nope_head_dim
++    return (
++        kv.ndim == 2
++        and kv.shape[1] == head_dim
++        and kv.dtype in (torch.bfloat16, torch.float16)
++        and weight.ndim == 1
++        and weight.shape[0] == head_dim
++        and cache.ndim == 4
++        and cache.shape[2] == 1
++        and cache.shape[3] == head_dim
++        and cache.stride(-1) == 1
++        and cache.dtype == kv.dtype
++        and slot_mapping.ndim == 2
++        and slot_mapping.shape[1] == 2
++        and slot_mapping.dtype in (torch.int32, torch.int64)
++        and cos.ndim == 4
++        and sin.ndim == 4
++        and cos.shape[-1] == rope_dim
++        and sin.shape[-1] == rope_dim
++        and rope_dim == ROPE_DIM
++        and cos.dtype == sin.dtype == torch.float32
++        and cos.shape[0] == sin.shape[0] == kv.shape[0]
++        and slot_mapping.shape[0] >= kv.shape[0]
++    )
++
++
++def register_kv_norm_partial_rope_scatter_warmup(
++    cache: torch.Tensor,
++    page_size: int,
++    *,
++    negate_sin: bool = False,
++) -> None:
++    """Register one concrete cache geometry without allocating device data."""
++    if cache.ndim != 4 or cache.shape[2] != 1 or cache.shape[-1] != HEAD_DIM:
++        return
++    if cache.dtype not in (torch.bfloat16, torch.float16):
++        return
++    _KV_NORM_PARTIAL_ROPE_SCATTER_KERNEL.register_warmup(
++        dtype=cache.dtype,
++        page_size=page_size,
++        negate_sin=negate_sin,
++    )
++
++
++def kv_norm_partial_rope_scatter(
++    kv: torch.Tensor,
++    weight: torch.Tensor,
++    cache: torch.Tensor,
++    slot_mapping: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    *,
++    eps: float = 1e-20,
++    nope_head_dim: int,
++    head_dim: int,
++    inverse: bool = False,
++) -> None:
++    """Write SWA KV in one launch: RMSNorm + interleave partial RoPE + scatter.
++
++    ``kv`` is the raw [T, head_dim] output of ``wkv.matmul``.  ``cache`` is the
++    4-D SWA cache plane; its squeezed logical view is
++    ``[cache.shape[0], cache.shape[1], head_dim]`` with strides
++    ``(cache.stride(0), cache.stride(1), 1)``.  ``slot_mapping`` is the builder's
++    [T, 2] coordinate map; rows with [-1, -1] are skipped.
++    """
++    assert kv.ndim == 2 and head_dim == kv.shape[1]
++    assert 0 <= nope_head_dim < head_dim
++    assert (head_dim - nope_head_dim) % 2 == 0
++    assert (head_dim - nope_head_dim) == ROPE_DIM
++    assert supports_kv_norm_partial_rope_scatter(
++        kv, weight, cache, slot_mapping, cos, sin, nope_head_dim, head_dim
++    )
++    if kv.shape[0] == 0:
++        return
++    grid = min(int(kv.shape[0]), get_vectorcore_num())
++    _KV_NORM_PARTIAL_ROPE_SCATTER_KERNEL(
++        kv=kv,
++        weight=weight,
++        cache=cache,
++        slot_mapping=slot_mapping,
++        cos=cos,
++        sin=sin,
++        num_tokens=int(kv.shape[0]),
++        num_pages=int(cache.shape[0]),
++        PAGE_SIZE=int(cache.shape[1]),
++        EPS=float(eps),
++        SIN_SCALE=(-1.0 if inverse else 1.0),
++        HALF_DIM=int(head_dim // 2),
++        HALF_ROPE=int((head_dim - nope_head_dim) // 2),
++        ROPE_PAIR_BASE=int(nope_head_dim // 2),
++        grid_size=grid,
++    )
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -53,6 +53,7 @@
+     get_full_cos_and_sin_dsa_for_layer,
+ )
+ from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
++from vllm_ascend.ops.triton.kv_norm_partial_rope_scatter import kv_norm_partial_rope_scatter, supports_kv_norm_partial_rope_scatter
+ from vllm_ascend.utils import (
+     get_potential_max_tokens,
+     npu_stream_switch,
+@@ -72,6 +73,18 @@
+ _LIMIT_CORE_AUX_AIV = int(_os.environ.get("VLLM_ASCEND_V41_LIMIT_CORE_AUX_AIV", "0") or 0)
+ _LIMIT_CORE_AIC = int(_os.environ.get("VLLM_ASCEND_V41_LIMIT_CORE_AIC", "0") or 0)
+ _QNORM_FUSE = _os.environ.get("VLLM_ASCEND_V41_QNORM_FUSE", "1").strip().lower() in ("1", "true", "yes")
++_USE_FUSE_KV = _os.environ.get("VLLM_ASCEND_V41_FUSE_KV_ROPE_SCATTER", "0").strip().lower() in ("1", "true", "yes")
++
++def _can_fuse_kv(attn, md) -> bool:
++    if getattr(attn, "packed_cache_ops", None) is not None:
++        return False
++    kn = getattr(attn, "kv_norm", None)
++    if getattr(kn, "weight", None) is None:
++        return False
++    if md is None:
++        return False
++    return getattr(md, "slot_mapping", None) is not None
++
+ _TRITON_SLOT_MAPPING = _os.environ.get("VLLM_ASCEND_V41_TRITON_SLOT_MAPPING", "1").strip().lower() in (
+     "1",
+     "true",
+@@ -648,10 +661,25 @@
+         main_stream.wait_event(kv_matmul_done)
+         with npu_stream_switch(aux_stream):
+             aux_stream.wait_event(part3_start)
+-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+-            self._apply_rotary(attn, kv, cos, sin)
+-            if not write_cache_on_main:
+-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
++            kv_fused = False
++            if _USE_FUSE_KV and _can_fuse_kv(attn, swa_metadata):
++                kv_norm_partial_rope_scatter(
++                    kv,
++                    attn.kv_norm.weight.data,
++                    attn.dsa_attn.swa_cache_layer.kv_cache,
++                    swa_metadata.slot_mapping,
++                    cos,
++                    sin,
++                    eps=getattr(attn.kv_norm, "variance_epsilon", 1e-20),
++                    nope_head_dim=attn.nope_head_dim,
++                    head_dim=attn.head_dim,
++                )
++                kv_fused = True
++            if not kv_fused:
++                kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
++                self._apply_rotary(attn, kv, cos, sin)
++                if not write_cache_on_main:
++                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+         main_stream.wait_stream(aux_stream)
+         if write_cache_on_main:

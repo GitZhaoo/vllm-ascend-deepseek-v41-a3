@@ -1,0 +1,154 @@
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -18,7 +18,15 @@
+ 
+ import functools
+ import gc
++import os
+ import time
++
++_WARM_PREFILL_GRAPH_MAX_TOKENS = int(
++    os.environ.get("VLLM_ASCEND_V41_WARM_PREFILL_GRAPH", "0")
++)
++_COLD_PREFILL_GRAPH_MAX_TOKENS = int(
++    os.environ.get("VLLM_ASCEND_V41_COLD_PREFILL_GRAPH", "0")
++)
+ from collections.abc import Iterable
+ from contextlib import AbstractContextManager
+ from copy import deepcopy
+@@ -1431,7 +1439,25 @@
+             num_new_tokens = num_scheduled_tokens
+             if num_draft_tokens_np is not None:
+                 num_new_tokens = num_new_tokens - num_draft_tokens_np
+-            one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
++            one_token_ext = (num_new_tokens == 1) & (
++                num_computed_prefill_tokens_np > 0
++            )
++            if _WARM_PREFILL_GRAPH_MAX_TOKENS > 1:
++                one_token_ext = (
++                    (num_new_tokens >= 1)
++                    & (num_new_tokens <= _WARM_PREFILL_GRAPH_MAX_TOKENS)
++                    & (num_scheduled_tokens <= _WARM_PREFILL_GRAPH_MAX_TOKENS)
++                    & (num_computed_prefill_tokens_np > 0)
++                )
++            if _COLD_PREFILL_GRAPH_MAX_TOKENS > 1:
++                cold_prefill = (
++                    (num_new_tokens == num_scheduled_tokens)
++                    & (num_new_tokens >= 1)
++                    & (num_new_tokens <= _COLD_PREFILL_GRAPH_MAX_TOKENS)
++                    & (num_scheduled_tokens <= _COLD_PREFILL_GRAPH_MAX_TOKENS)
++                    & (num_computed_prefill_tokens_np == 0)
++                )
++                one_token_ext = one_token_ext | cold_prefill
+             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
+             decode_graph_eligible = bool(
+                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import gc
+ import itertools
++import os
+ from collections import defaultdict
+ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+ from contextlib import ExitStack
+@@ -308,6 +309,7 @@
+ 
+         decode_descs: list[BatchExecutionDescriptor] = []
+         token_keyed_descs: list[BatchExecutionDescriptor] = []
++        warm_prefill_descs: list[BatchExecutionDescriptor] = []
+         # With one routine for every batch, decode batches take token-keyed graphs.
+         capture_decode = separate_decode_routine and decode_mode != CUDAGraphMode.NONE
+         if capture_decode and self.varlen_decode:
+@@ -354,6 +356,58 @@
+                 if ubatch_desc is not None:
+                     decode_descs.append(ubatch_desc)
+ 
++        if capture_decode:
++            warm_prefill_max_q = max(
++                int(os.environ.get("VLLM_ASCEND_V41_WARM_PREFILL_GRAPH", "0")),
++                int(os.environ.get("VLLM_ASCEND_V41_COLD_PREFILL_GRAPH", "0")),
++            )
++            if warm_prefill_max_q > self.decode_query_len:
++                if self.varlen_decode:
++                    existing_sizes = set(varlen_sizes)
++                    max_varlen = max(varlen_sizes) if varlen_sizes else 0
++                else:
++                    existing_sizes = set()
++                    max_varlen = (
++                        max((d.num_tokens for d in decode_descs), default=0)
++                    )
++                buckets_env = os.environ.get(
++                    "VLLM_ASCEND_V41_WARM_PREFILL_BUCKETS", ""
++                ).strip()
++                if buckets_env:
++                    raw_targets = [
++                        int(x.strip()) for x in buckets_env.split(",") if x.strip()
++                    ]
++                else:
++                    raw_targets = [
++                        14,
++                        28,
++                        52,
++                        100,
++                        130,
++                        max(200, max_varlen + 8),
++                        256,
++                        384,
++                    ]
++                warm_sizes: list[int] = []
++                for target_s in raw_targets:
++                    if target_s <= warm_prefill_max_q + 2 or target_s >= max_varlen:
++                        cand_s = target_s
++                        while cand_s in existing_sizes or cand_s in warm_sizes:
++                            cand_s += 2
++                        warm_sizes.append(cand_s)
++                for num_tokens, num_active_loras in product(
++                    warm_sizes, self.lora_capture_cases
++                ):
++                    warm_prefill_descs.append(
++                        BatchExecutionDescriptor(
++                            cg_mode=decode_mode,
++                            num_tokens=num_tokens,
++                            num_reqs=min(num_tokens, self.max_num_reqs),
++                            max_query_len=min(num_tokens, warm_prefill_max_q),
++                            num_active_loras=num_active_loras,
++                        )
++                    )
++
+         for num_tokens, num_active_loras in product(
+             prefill_sizes, self.lora_capture_cases
+         ):
+@@ -385,7 +439,7 @@
+         descs_by_mode: defaultdict[CUDAGraphMode, list[BatchExecutionDescriptor]] = (
+             defaultdict(list)
+         )
+-        for desc in decode_descs + token_keyed_descs:
++        for desc in decode_descs + token_keyed_descs + warm_prefill_descs:
+             descs_by_mode[desc.cg_mode].append(desc)
+         for mode, descs in descs_by_mode.items():
+             descs.sort(key=lambda d: d.num_tokens, reverse=True)
+@@ -419,6 +473,20 @@
+                 ]
+                 current_range_start = 0
+                 for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
++                    matching = list(group)
++                    for i in range(current_range_start, num_tokens + 1):
++                        key = (i, num_active_loras)
++                        self._candidates.setdefault(key, []).extend(matching)
++                    current_range_start = num_tokens + 1
++
++        if warm_prefill_descs:
++            wp_descs = sorted(warm_prefill_descs, key=lambda d: d.num_tokens)
++            for num_active_loras in self.lora_capture_cases:
++                lora_descs = [
++                    d for d in wp_descs if d.num_active_loras == num_active_loras
++                ]
++                current_range_start = 0
++                for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
+                     matching = list(group)
+                     for i in range(current_range_start, num_tokens + 1):
+                         key = (i, num_active_loras)
