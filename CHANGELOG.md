@@ -3,6 +3,45 @@
 All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+
+## [1.4.0] — 2026-12-24
+
+### Added
+
+- **2 节点无量化（BF16）部署方案**：在 2 × (8×Ascend 910C A3, 16 die) = 32 die 上以
+  `TP8 × DP4`（每节点 local DP2）/ `EP32` 运行官方 FP8/FP4 checkpoint；新增
+  `config/dsv41-bf16-2node.env`、`scripts/serve_bf16.sh`、`scripts/bf16/`（`env.sh`、
+  `serve.sh`、`integration.sh`、`contract.py`、`check.sh`、`start.sh`、`stop_instance.sh`、
+  `rollback.sh`、`peer.sh`、`graph/`、`moe/`、`kv/`、`router/`、`compat/`）。
+- **官方 FP8/FP4 流式解码到 BF16**：`scripts/bf16/compat/official_bf16.py` 按 rank 过滤
+  目标 dense FP8 / routed-expert FP4 / FP8-E8M0 Engram 并解码为 BF16；DSpark draft 用
+  自身并行配置重算 EP-local 专家集并与 `BaseModelLoader` 严格对账；不二次量化，
+  `contract.py` 禁止 argv 出现 `--quantization` / `--api-key` 等旗标。
+- **每节点独立 512 GiB MemCache 池**：`host_shm`、`32 GiB/rank × 16 = 512 GiB/node`、
+  `kv_role=kv_both`、`load_async=false`、端口 `5310/6310/8310`；`kvctl.sh` 以 PID 身份 /
+  环回监听归属 / metrics 三重核验 `ready`。
+- **无状态 DP 路由**：`scripts/bf16/router/dp_router.py`（`127.0.0.1:18125` → `:18124`，
+  dp-size=4、node-size=2、max_skew=0、O(1) 多点长前缀指纹、同节点兄弟 DP 亲和、
+  有界 64 MiB 透明 `Content-Encoding: gzip` 解压、`/router/health`）。
+- **单测**：`tests/test_dp_router.py`（11/11）、`tests/ut/bf16/test_idle_wave.py`（8/8）、
+  `tests/ut/bf16/test_bf16_contract.py`（15/15）、`tests/ut/bf16/test_official_bf16.py`（10/10）。
+- **文档**：[`docs/deploy-2node-bf16.md`](docs/deploy-2node-bf16.md)、
+  [`docs/architecture.md`](docs/architecture.md) 2 节点拓扑与路由分工、
+  [`docs/performance-changelog.md`](docs/performance-changelog.md) §16。
+
+### Changed
+
+- `Makefile` 新增 `serve-bf16` / `bf16-check` / `test-bf16`，`lint` 与 `test` 覆盖
+  `scripts/bf16/` 与 `tests/ut/bf16/`；`.github/workflows/ci.yml` 同步扩展 shell/Python/
+  py3.7 语法与单测目录；`.gitignore` 忽略 `bf16-run*/`、`scripts/bf16/kv/state/`、
+  `scripts/bf16/graph/state/`、`scripts/bf16/cache/`、`*.prom`。
+- **实测（本机回环 `127.0.0.1:18125` / `:18124`）**：`single` **120.2 tok/s**（峰 128.5）/
+  TTFT **232.7 ms**；`dual c32` **2,339.7 tok/s**（峰 2,387.0）/ TTFT **464.9 ms**；
+  `dual c64` **3,909.5 tok/s**（峰 4,084.3，直连峰 4,319.9）/ TTFT **593.7 ms**
+  （pinned 442.8–455.5 ms，64/64 <500 ms）；128K cold **10.03 s** / HBM warm **0.32 s** /
+  DRAM 命中 **0.44 s**（130,944 tokens）；256K cold **21.51 s** / HBM warm **0.59 s**；
+  1M（983,040 tokens）**133.41 s** 通过。
+
 ## [1.3.0] — 2026-12-20
 
 Round-2 / Round-3 / Round-3.1 性能优化、静态核快加载与稳定性补丁同步。

@@ -16,32 +16,39 @@ jobs:
 
       - name: Shell syntax
         run: |
-          for f in scripts/*.sh examples/*.sh; do
-            bash -n "$f"
+          find scripts examples -type f -name '*.sh' | sort | while IFS= read -r f; do
+            bash -n "$f" || exit 1
           done
 
       - name: ShellCheck
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S error scripts/*.sh examples/*.sh
+            shellcheck -S error $(find scripts examples -type f -name '*.sh' | sort)
           else
             echo "shellcheck unavailable, skipping"
           fi
 
       - name: Python compile
-        run: python3 -m py_compile scripts/*.py tests/*.py examples/*.py
+        run: python3 -m py_compile $(find scripts tests examples -type f -name '*.py' | sort)
 
       - name: Python 3.7 syntax (air-gapped host helper scripts)
         run: |
           python3 - <<'PY'
           import ast, glob
-          for f in glob.glob("scripts/*.py") + glob.glob("tests/*.py") + glob.glob("examples/*.py"):
+          files = (
+              sorted(glob.glob("scripts/**/*.py", recursive=True))
+              + sorted(glob.glob("tests/**/*.py", recursive=True))
+              + sorted(glob.glob("examples/*.py"))
+          )
+          for f in files:
               ast.parse(open(f, encoding="utf-8").read(), f, feature_version=(3, 7))
-          print("py3.7 syntax ok")
+          print("py3.7 syntax ok", len(files))
           PY
 
       - name: Install test dependencies
         run: pip install -r requirements.txt
 
       - name: Unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s tests/ut/bf16 -v

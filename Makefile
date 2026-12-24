@@ -2,7 +2,7 @@ SHELL  := /bin/bash
 ROOT   := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PYTHON ?= python3
 
-.PHONY: help doctor setup patches verify serve status stop kill watchdog-start watchdog-stop watchdog-status router-restart kvpool-start kvpool-stop kvpool-status kvpool-check smoke bench bench8 bench-dual analyze test test-patches lint clean container-up container-down container-status container-shell container-recreate container-cmd probe
+.PHONY: help doctor setup patches verify serve status stop kill watchdog-start watchdog-stop watchdog-status router-restart kvpool-start kvpool-stop kvpool-status kvpool-check smoke bench bench8 bench-dual analyze test test-patches lint clean container-up container-down container-status container-shell container-recreate container-cmd probe serve-bf16 bf16-check test-bf16
 
 help:
 	@echo "vllm-ascend-deepseek-v41-a3"
@@ -37,6 +37,9 @@ help:
 	@echo "  make bench8          单流 1024-token 输出压测"
 	@echo "  make bench-dual      双前缀并发压测（scripts/bench_dual.py）"
 	@echo "  make analyze LOG=... serve 日志分析（停顿占比 / lockstep / KV 饱和）"
+	@echo "  make serve-bf16     启动 2 节点无量化 BF16 部署（leader；生产用 scripts/bf16/start.sh）"
+	@echo "  make bf16-check     双节点 BF16 CLI 契约 dry-run + KV 池预检"
+	@echo "  make test-bf16      BF16 定向单测（dp_router / idle_wave / contract / official_bf16）"
 	@echo "  make test            单元测试（patch 状态 / OCI 解包 / router / 日志分析）"
 	@echo "  make test-patches    补丁定向回归（Triton slot mapping / KV 池抢占；需 NPU）"
 	@echo "  make lint            bash -n / py_compile"
@@ -128,6 +131,7 @@ analyze:
 
 test:
 	python3 -m unittest discover -s $(ROOT)/tests -v
+	python3 -m unittest discover -s $(ROOT)/tests/ut/bf16 -v
 
 # These tests need torch_npu and the patched source tree. They import
 # vllm / vllm_ascend, so PYTHONPATH must reach both trees inside the rootfs.
@@ -140,12 +144,22 @@ test-patches:
 	  $(PYTHON) -m pytest $(ROOT)/tests/ut -q
 
 lint:
-	@for f in $(ROOT)/scripts/*.sh $(ROOT)/examples/*.sh; do bash -n "$$f" || exit 1; done
-	@python3 -m py_compile $(ROOT)/scripts/*.py $(ROOT)/tests/*.py $(ROOT)/examples/*.py
+	@for f in $$(find $(ROOT)/scripts $(ROOT)/examples -type f -name '*.sh' | sort); do bash -n "$$f" || exit 1; done
+	@python3 -m py_compile $$(find $(ROOT)/scripts $(ROOT)/tests $(ROOT)/examples -type f -name '*.py' | sort)
 	@# The air-gapped host only has Python 3.7: helper scripts must still parse there.
-	@python3 -c "import ast,glob,sys; [ast.parse(open(f,encoding='utf-8').read(), f, feature_version=(3,7)) for f in glob.glob('$(ROOT)/scripts/*.py')+glob.glob('$(ROOT)/tests/*.py')+glob.glob('$(ROOT)/examples/*.py')]; print('py3.7 syntax ok')"
-	@command -v shellcheck >/dev/null 2>&1 && shellcheck -S warning $(ROOT)/scripts/*.sh $(ROOT)/examples/*.sh || true
+	@python3 -c "import ast,glob; fs=sorted(glob.glob('$(ROOT)/scripts/**/*.py',recursive=True))+sorted(glob.glob('$(ROOT)/tests/**/*.py',recursive=True))+sorted(glob.glob('$(ROOT)/examples/*.py')); [ast.parse(open(f,encoding='utf-8').read(), f, feature_version=(3,7)) for f in fs]; print('py3.7 syntax ok', len(fs))"
+	@command -v shellcheck >/dev/null 2>&1 && shellcheck -S warning $(find $(ROOT)/scripts $(ROOT)/examples -type f -name '*.sh' | sort) || true
 	@echo "lint ok"
+
+serve-bf16:
+	bash $(ROOT)/scripts/serve_bf16.sh --role leader
+
+bf16-check:
+	bash $(ROOT)/scripts/bf16/check.sh
+
+test-bf16:
+	python3 $(ROOT)/tests/test_dp_router.py
+	python3 -m unittest discover -s $(ROOT)/tests/ut/bf16 -v
 
 clean:
 	rm -rf $(ROOT)/logs/*.log

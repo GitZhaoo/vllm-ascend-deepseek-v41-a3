@@ -30,3 +30,10 @@ rootfs034/
 rootfs034.layers/
 runtime/
 static_kernel_compile_outputs/
+
+# BF16 2-node runtime state (run dirs / KV meta state / graph state / compile cache)
+bf16-run*/
+scripts/bf16/kv/state/
+scripts/bf16/graph/state/
+scripts/bf16/cache/
+*.prom

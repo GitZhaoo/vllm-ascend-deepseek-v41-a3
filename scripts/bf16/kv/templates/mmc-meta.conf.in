@@ -1,0 +1,4 @@
+ock.mmc.meta_service_url = tcp://127.0.0.1:5310
+ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6310
+ock.mmc.meta_service.metrics_url = http://127.0.0.1:8310
+ock.mmc.log_level = info

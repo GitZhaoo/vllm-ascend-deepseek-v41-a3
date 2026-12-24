@@ -35,6 +35,34 @@
 - 所有 NPU worker 的进程名以 `VLLM::` 开头，这是清理脚本的可靠匹配依据
   （`pgrep -f` 会误匹配 shell 自身命令行，不能用于杀进程）。
 
+### 1.1 2 节点无量化（BF16）拓扑
+
+2 节点方案在每台 16 die 节点上各起一个 vLLM 单入口（:18124，内部 4 个 APIServer），
+两节点合计 `TP8 × DP4`（每节点 local DP2）/ `EP32`；上层的 `dp_router` 是无状态本地路由，
+不再依赖 ZMQ KV 事件。
+
+```
+                        ┌───────────────────────────┐
+ 客户端 ──────────────▶│ dp_router.py (127.0.0.1:18125)│
+                        │ 无状态前缀均衡 + 节点亲和     │
+                        └──────┬──────────────────┬───┘
+                   ┌──────────▼──┐       ┌──────▼──────────┐
+                   │ 节点 0 18124 │       │ 节点 1 18124     │
+                   │ DP 18126     │       │ DP 18126         │
+                   │ TP8 / DP2    │       │ TP8 / DP2        │
+                   └──────┬───────┘       └──────┬───────────┘
+                          └──── 16 die ───────────└
+              每节点独立：MemCache host_shm 512 GiB（5310/6310/8310）
+              合计：TP8 × DP4 = 32 die / EP32
+```
+
+- 每节点 16 rank × 32 GiB = **512 GiB** 宿主机内存（`kv_role=kv_both`、`load_async=false`）；
+  `MetaService` 纯 CPU，不占 HBM；两端端口族相同但互不连接（`host_shm` 本地）。
+- 角色：第 0 节点 `leader`（`--host 127.0.0.1 --port 18124`），第 1 节点 `headless`
+  （`--headless --data-parallel-start-rank 2`）；`contract.py` 对两者分别钉死。
+- 每节点 `--api-server-count 4`、`--renderer-num-workers 4`、`TOKENIZERS_PARALLELISM=false`、
+  `--reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41 --enable-auto-tool-choice`。
+
 ## 2. 运行时：裸 rootfs（native）与 docker
 
 native（默认，`DSV41_RUNTIME=native`）把镜像 OCI 层直接解包到宿主目录，然后：
@@ -108,6 +136,25 @@ score(rank) = 该 rank 上未命中的 prompt token
 `/health` 只有在**两个 rank 都健康**时才返回 200；单 rank 未就绪返回 503。
 只重启路由器（不动 vLLM，约 1 秒中断）：`ROUTER_RESTART=1 bash scripts/serve.sh`。
 
+## 4.1 `prefix_router.py` 与 `dp_router.py` 的分工
+
+W8A8 单机方案仍用 `prefix_router.py`（8021；ZMQ KV 事件 + `cost` 打分）；
+2 节点 BF16 方案用独立的 `scripts/bf16/router/dp_router.py`（18125，dp-size=4、node-size=2）：
+
+| 维度 | `prefix_router.py` | `dp_router.py`（BF16 2 节点） |
+|---|---|---|
+| 端口链 | 8021 → supervisor 8020 → rank 8022/8023 | 18125 → 各节点 18124（DP RPC 18126） |
+| 前缀输入 | ZMQ `BlockStored`/`BlockRemoved` + 128-token 链式指纹 | 无状态；O(1) 多点定长前缀指纹（读请求体） |
+| 路由策略 | `cost`：未命中 token + 排队 prefill + KV 饱和罚分 | max_skew=0；`in_flight` → `pending_prefill` → 同节点兄弟 DP 亲和 |
+| 透明解压 | 无 | 有界 64 MiB `Content-Encoding: gzip`（`gzip`/`x-gzip`，413/400 拒绝） |
+| 运维 | `ROUTER_RESTART=1` 只重启 router | `router/start.sh` / `stop.sh`；`/router/health` 只读快照 |
+
+两者都只把客户端 `Authorization` 原样透传到上游，**从不读取或记录 API key**。
+
+BF16 KV 池与 W8A8 的差异：每节点独立 `512 GiB`（`32 GiB/rank × 16`）、端口
+`5310/6310/8310`（W8A8 为 5100/6100/8100）、固定 `load_async=false`；
+`host_rdma`/`device_rdma` 同样不可用，只用 `host_shm`。
+
 ## 5. 外部 KV 池（MemCache / `host_shm`）
 
 prefix cache 只活在 die 的 HBM 里，容量有限。外部池把它扩到宿主内存：
@@ -144,6 +191,10 @@ client → prefix_router:8021 ─┬─→ rank0 API :8022 ─ DP0/TP8 ─┐
 池容量不足或端口冲突时 `kvpool.sh ensure` 直接失败并**中止起服**（不会等到模型加载完才炸）。
 上调容量前先跑 `bash scripts/kvpool.sh check-capacity`（= `make kvpool-check`）。
 
+BF16 2 节点部署在此基础上按**节点**各起一套独立的 `MemCache` 池（`host_shm`，
+`32 GiB/rank × 16 rank = 512 GiB/node`，`kv_role=kv_both`、`load_async=false`，端口
+`5310/6310/8310`）；`kvctl.sh` 以 PID 身份 / 环回监听归属 / metrics 三重核验 `ready`。
+
 ## 6. 显存布局（实测，单 die）
 
 | 项 | 8192 批次 | 16384 批次（生产） | `GPU_MEM_UTIL=0.93` |
@@ -172,6 +223,9 @@ client → prefix_router:8021 ─┬─→ rank0 API :8022 ─ DP0/TP8 ─┐
 | rank0 / rank1 API 端口 | 8022 / 8023 | `DSV41_DP_BASE_PORT` |
 | KV 事件 ZMQ 端口 | 5557 / 5558 | `DSV41_KV_EVENTS_BASE_PORT` |
 | KV 池 MetaService | 5100 / 6100 / 8100 | `DSV41_KV_META_PORT` / `_STORE_PORT` / `_METRICS_PORT` |
+| BF16 vLLM 单入口 / DP RPC（每节点） | 18124 / 18126 | `DSV41_BF16_SERVE_PORT` / `DSV41_BF16_DP_RPC_PORT` |
+| BF16 dp_router | 18125 | `DSV41_BF16_ROUTER_HOST` / `DSV41_BF16_ROUTER_PORT` |
+| BF16 每节点 KV 池 MetaService | 5310 / 6310 / 8310 | `DSV41_KV_POOL_META_PORT` / `_STORE_PORT` / `_METRICS_PORT` |
 | ApiServer 鉴权 | `--api-key` | `DSV41_API_KEY` |
 | 服务 / router / watchdog PID | `/tmp/dsv41_{serve,router,watchdog}.pid` | `DSV41_{SERVE,ROUTER,WATCHDOG}_PID_FILE` |
 | 服务日志 / router 日志 / watchdog 日志 | `logs/serve_<ts>.log` / `logs/router.log` / `logs/watchdog.log` | `DSV41_RESULTS` / `DSV41_LOG_DIR` |

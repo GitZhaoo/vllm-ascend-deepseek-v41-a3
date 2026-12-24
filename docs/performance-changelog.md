@@ -303,3 +303,47 @@ python3 scripts/bench_stream.py --base-url http://127.0.0.1:8022 --prompt-repeat
 | `FULL_AND_PIECEWISE` | 首个 prefill 触发 NPU/HCCL 异常退出 |
 | `Engram use_thp` | DP2 共置部署不可用（需 `dp_shared_memory=false` + 每 rank 一份大表） |
 | `0202 limit-core`（移植到 v0.34） | 127.6，与基线同档；保留但默认关 |
+
+---
+
+## 16. 2 节点无量化（BF16）部署（2026-12-24）
+
+**改了什么**：新增 2 × (8×Ascend 910C A3, 16 die) = 32 die 的 BF16 方案：官方 FP8/FP4
+checkpoint 由 `scripts/bf16/compat/official_bf16.py` 在内存里流式解码到 BF16（不二次
+量化、零精度损失）；`TP8 × DP4`（每节点 local DP2）/ `EP32`；`FULL_DECODE_ONLY` +
+15 个 6N 桶；`NPUGRAPH_EX=1`（AOT graph）替代静态核；`MOE_FUSED_MC2=1`（BF16 plain
+fused）+ `HCCL_BUFFSIZE=512`；每节点独立 512 GiB MemCache `host_shm` 池
+（`kv_both`、`load_async=false`、5310/6310/8310）；无状态 `dp_router`（18125 → 18124，
+max_skew=0、O(1) 多点长前缀指纹、同节点兄弟 DP 亲和、有界 64 MiB 透明 `gzip` 解压）。
+入口：`scripts/serve_bf16.sh` / `scripts/bf16/start.sh` / `scripts/bf16/check.sh`，
+配置 `config/dsv41-bf16-2node.env`（详见 [2 节点 BF16 部署方案](deploy-2node-bf16.md)）。
+
+**实测**（本机回环 `127.0.0.1:18125` / `:18124`，温度 0、流式输出）：
+
+| 场景 | 整机聚合/单流 tok/s | 峰值 tok/s | TTFT 中位 |
+|---:|---:|---:|---:|
+| `single` | **120.2** | **128.5** | **232.7 ms** |
+| `dual c32` | **2,339.7** | **2,387.0** | **464.9 ms** |
+| `dual c64` | **3,909.5** | **4,084.3**（直连峰值 **4,319.9**） | **593.7 ms** |
+
+- `dual c64` pinned 复测 TTFT **442.8–455.5 ms**，**64/64 请求 < 500 ms**；
+- 长上下文（本机回环 `127.0.0.1:18125`）：128K cold **10.03 s** / HBM warm **0.32 s** /
+  跨 DP 同节点 MemCache DRAM 命中 **0.44 s**（搬运 **130,944 tokens**）；256K cold
+  **21.51 s** / HBM warm **0.59 s**；1M（`983,040` tokens）**133.41 s** 通过。
+
+**工程验证记录**：
+
+- 2 节点 BF16 上 `NPUGRAPH_EX=1`（AOT graph）全面优于 capture-time 静态核方案；
+- `AscendStoreConnector` 的 `load_async=true` 会让单流与冷 Prefill 显著退化，保持关闭；
+- `MOE_FUSED_MC2=2/3` 与 `FlashComm1` 是 W8A8 专属，`moe/env.sh` / `contract.py` 双层拒绝。
+
+**复现**：
+
+```bash
+bash scripts/bf16/check.sh
+bash scripts/bf16/start.sh --confirmed-bf16
+bash scripts/bf16/router/start.sh
+python3 scripts/bench_stream.py --base-url http://127.0.0.1:18125 --prompt-repeat 13 --max-tokens 256 --warmup 1 --repeats 3 --spec-k 5
+python3 scripts/bench_dual.py --base-url http://127.0.0.1:18125 --prompt-repeat 11 --max-tokens 256 --concurrency 32,64 --repeats 5 --strict
+```
+

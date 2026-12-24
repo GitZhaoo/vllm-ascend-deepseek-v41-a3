@@ -5,6 +5,13 @@
 启动 / 托管 / 诊断脚本、v0.34 补丁序列、自研 A3 AscendC 融合算子、外部 KV 池与 prefix router，
 以及全部实测数据与复现命令。它不是 vLLM / vLLM Ascend 的 fork。
 
+> **2 节点无量化（BF16）方案**：在 2 × (8×Ascend 910C A3, 16 die) = 32 die 上，以
+> TP8 × DP4（每节点 local DP2）/ EP32 部署官方 FP8/FP4 checkpoint：由
+> `scripts/bf16/compat/official_bf16.py` 在内存里流式解码到 BF16（不二次量化、零精度损失），
+> 配官方 AOT graph（`NPUGRAPH_EX=1`）、plain BF16 MoE（`MOE_FUSED_MC2=1`）、每节点独立
+> 512 GiB MemCache 池（5310/6310/8310）与无状态 `dp_router`（127.0.0.1:18125 → 127.0.0.1:18124）。
+> 入口 `scripts/serve_bf16.sh`，详见[2 节点 BF16 部署方案](docs/deploy-2node-bf16.md)。
+
 > **2026-12-17 Round-3 / Round-3.1（Capture-time Static Kernel + 0008 快加载）**：修复 A3 原生 rootfs 下 Static Kernel 的 5 处根因并切换为捕获期静态核编译（`npugraph_ex=0 + static_kernel=1 + super_kernel=0`），叠加 Warm/Cold Prefill FULL ACLGraph（≤2112）、F1 KV 融合、NPU Fast `greedy_argmax` 与 A3 加固版 `0008` 预装快照快加载（二次冷启 40.6 min → **6.4 min**，63 图捕获 2,127 s → **64 s**）；单流 2K 达 **178–181 tok/s（22.4–22.6 ms/step）**，双前缀并发 `c=64` 达 **4,701–4,772 tok/s**。同步合入 `vllm-ec` encoder 缓存解耦、`vllm-ascend#21566` Engram 分块注册及 V4.1 文本图像占位符转义补丁。
 
 > **2026-12-14 稳定性修复（关闭 A3 多流 Engram 重叠）**：在保留 `DSV41_FUSED_MC2=3` 及全部优化的前提下，把 `DSV41_ENGRAM_OVERLAP` 默认值设为 `0`（对齐上游 `ascend_config.py` 在 A3 上的默认策略），消除 Layer 0 满核 `MegaMoE`（48/48 AIV + `SyncAll<true>()`）与 `_engram_prepare_stream` 上 TP=8 HCCL AIV `AllGather` 并发导致的跨流 AIV 核资源 AB-BA 死锁；完整定位与设备转储证据见 [2026-12-14 事故分析](docs/ops-incidents-2026-12-14.md)。
@@ -22,6 +29,10 @@
 - **MegaMoE 与自研 / 融合算子**：`enable_fused_mc2=3` + `enable_shared_expert_dp=true`；F1 Triton 单核融合 `kv_norm + partial RoPE + SWA scatter`；自研 A3 纯 AIV 算子 `HcPre v8` 与 `HcPostAivFast`（联合重编 `libcust_opmaster_rt2.0.so`，支持黑名单保护与一键回退）。
 - **稳定性与协议加固**：Engram `aclrtHostRegisterV2` ≤5 GiB 分块注册（`#21566`，兼容新 HDK）、多模态 `encoder_cache_size` 解耦（`V41_ENCODER_CACHE_TOKENS=32768`）、V4.1 对话文本中字面图像占位符自动转义。
 - **外部 KV 池 + prefix router**：AscendStoreConnector + MemCache（`host_shm`）把 prefix cache 扩到宿主内存；`cost` 策略按“未命中 token + 排队 prefill + KV 饱和”选 rank。
+- **2 节点无量化（BF16）方案**：32 die 上 TP8 × DP4 / EP32 跑官方 FP8/FP4 checkpoint，
+  由 `official_bf16` 流式解码为 BF16（不产生二次量化 checkpoint）；`NPUGRAPH_EX=1` +
+  `MOE_FUSED_MC2=1` + 每节点独立 512 GiB MemCache `host_shm` 池 + 无状态 `dp_router`
+  （同节点兄弟 DP 亲和、O(1) 多点长前缀指纹、有界 64 MiB 透明 `gzip` 解压）。
 
 ## 实测性能（v0.34.0rc1 + Round-3 / Round-3.1，默认部署 1214-W8A8）
 
@@ -55,6 +66,21 @@ python3 scripts/bench_dual.py --base-url http://127.0.0.1:8021 --prompt-repeat 1
 | 32 | **2,965.7** | **104.1** | **234.8 ms** |
 | 64 | **4,701.1**（快加载复测 **4,772.0**） | **84.9** | **381.2 ms** |
 
+### 2 节点无量化（BF16，2×16 die，TP8 × DP4 / EP32）
+
+本机回环 `127.0.0.1:18125`（DP 路由）/ `:18124`（上游）实测，温度 0、流式输出；仅列回环数字：
+
+| 场景 | 整机聚合 / 单流（tok/s） | 峰值（tok/s） | TTFT 中位 |
+|---:|---:|---:|---:|
+| `single`（单流） | **120.2** | **128.5** | **232.7 ms** |
+| `dual c32` | **2,339.7** | **2,387.0** | **464.9 ms** |
+| `dual c64` | **3,909.5** | **4,084.3**（直连峰值 4,319.9） | **593.7 ms** |
+
+`dual c64` pinned 复测 TTFT **442.8–455.5 ms，64/64 请求 <500 ms**。长上下文（本机回环）：
+128K cold **10.03 s** / HBM warm **0.32 s** / 跨 DP 同节点 MemCache DRAM 命中 **0.44 s**
+（搬运 130,944 tokens）；256K cold **21.51 s** / HBM warm **0.59 s**；1M（983,040 tokens）
+**133.41 s** 通过。完整表格、工程验证记录与回滚见[2 节点 BF16 部署方案](docs/deploy-2node-bf16.md)。
+
 ## 快速开始
 
 ```bash
@@ -74,6 +100,16 @@ bash scripts/doctor.sh
 bash scripts/serve.sh            # = make serve；默认部署 1214-W8A8（自动加载 config/dsv41-1214.env）
 curl --noproxy '*' --fail http://127.0.0.1:8021/health
 python3 tests/smoke_test.py && python3 scripts/bench_stream.py --prompt-repeat 13 --repeats 3
+```
+
+2 节点无量化（BF16，32 die）时（先在 `config/dsv41.local.env` 配好两个管理地址、
+权重目录、`DSV41_API_KEY` 与 peer SSH 占位）：
+
+```bash
+bash scripts/bf16/check.sh                       # 双节点 dry-run + KV 池预检
+bash scripts/bf16/start.sh --confirmed-bf16      # leader + peer 事务启动
+bash scripts/bf16/router/start.sh                # 127.0.0.1:18125 → 127.0.0.1:18124
+curl --noproxy '*' -fs http://127.0.0.1:18125/router/health
 ```
 
 可选增强：DispatchV2 OPP 覆盖层：`bash scripts/build_dispatch_v2_fix.sh`（运行中即可做，约 40s，`serve.sh` 会自动接管
@@ -101,6 +137,7 @@ HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deploym
 |---|---|
 | [deployment.md](docs/deployment.md) | 从零到可服务：rootfs、补丁、OPP、自研算子、HDK 兼容、回滚 |
 | [deploy-1214.md](docs/deploy-1214.md) | 1214-W8A8 权重部署：模型级配置、环境补丁、HCCL 模式、启动/切换/回滚 |
+| [deploy-2node-bf16.md](docs/deploy-2node-bf16.md) | 2 节点无量化（BF16）：TP8×DP4/EP32、官方 FP8/FP4 流式解码、512 GiB/node KV 池、dp_router、实测与回滚 |
 | [offline-deployment.md](docs/offline-deployment.md) | 离线 / 旧 glibc 宿主的 docker 运行时（含 v0.34 镜像切法） |
 | [architecture.md](docs/architecture.md) | 进程与端口拓扑、请求链路、prefix router、KV 池、显存布局 |
 | [performance-changelog.md](docs/performance-changelog.md) | 每个版本 / 优化改了什么、拿到多少、如何复现 |
