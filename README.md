@@ -34,7 +34,7 @@
   `MOE_FUSED_MC2=1` + 每节点独立 512 GiB MemCache `host_shm` 池 + 无状态 `dp_router`
   （同节点兄弟 DP 亲和、O(1) 多点长前缀指纹、有界 64 MiB 透明 `gzip` 解压）。
 
-## 实测性能（v0.34.0rc1 + Round-3 / Round-3.1，默认部署 1214-W8A8）
+## 实测性能（v0.34.0rc1 + Round-3 / Round-3.1，默认部署 1214-W8A8；Round-5 可选算子为 opt-in）
 
 默认部署 `DeepSeek-V4.1-Flash-1214`（W8A8-Ascend，139 safetensors / 727.2 GiB）在单台 8×Ascend 910C（A3，16 die）上的实测读数；
 温度 0、流式输出，**不含首 token 等待**；每档 1 warmup + 3 发取中位（`temperature=0` 与基线逐字节一致）。
@@ -65,6 +65,33 @@ python3 scripts/bench_dual.py --base-url http://127.0.0.1:8021 --prompt-repeat 1
 | 16 | **1,731.8** | **119.5** | **150.9 ms** |
 | 32 | **2,965.7** | **104.1** | **234.8 ms** |
 | 64 | **4,701.1**（快加载复测 **4,772.0**） | **84.9** | **381.2 ms** |
+
+### 2026-12-29 Round-5 可选融合解码算子：`mhc_a3` (V7b BF16-Gate) + `qb8`（opt-in，`c=64` 达 5,005.6 tok/s）
+
+> 从上游开源项目 [CJYLZS/vllm-ascend-deepseek-v41-a2](https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2) 移植并适配至 Ascend 910C（A3，`dav-2201`）W8A8 的两组**可选（opt-in）**融合解码算子（默认不改 `series.conf` 与默认配置，按需通过 `DSV41_OPT_MHC=1` / `DSV41_OPT_QB8=1` 开启）：`mhc_a3`（融合 `HcPost + HcPre + RmsNorm + Router Gate`，BF16 输出直供 MegaMoE，Dynamo `direct_register_custom_op` 接入 43L target + 3L MTP）与 `qb8`（融合 `Q_B` W8A8 + partial RoPE，`mode=6`，扩至 `M<=192` 覆盖全部 15 个 6N decode 桶）。16/16 rank 命中且通过 `M=6/24/192` 逐 bit 自检、0 fallback、0 Traceback，`temp=0` 语义指纹 `532ff64864919509` 逐字节一致，稳态 HBM `61,990 / 65,536 MB`。补丁与 AscendC 源码见 [`scripts/patches/optional/round5-a3-decode-kernels/`](scripts/patches/optional/round5-a3-decode-kernels/README.md)，完整记录见 [`docs/optimization-2026-12-29-a3-decode-kernels.md`](docs/optimization-2026-12-29-a3-decode-kernels.md)。
+
+**单流**（`bench_stream.py`，直连 `:8022`，`max_tokens=256`，`spec-k=5`，3 发中位）：
+
+| 输入 token | Round-3.1 默认（tok/s · TTFT · ms/step） | **Round-5 `mhc_a3 + qb8`（tok/s · TTFT · ms/step）** | 变化 |
+|---:|:---:|:---|:---|
+| ≈2.0K (r=13) | 178.20 · 72.4 ms · 22.62 | **182.85** (182.80–185.89) · **70.4 ms** · **22.16** | **+2.6%** · −0.46 ms/step |
+| ≈8.2K (r=52) | 175.53 · 81.7 ms · 22.59 | **179.86** (179.81–180.15) · **84.2 ms** · **22.15** | **+2.5%** · −0.44 ms/step |
+| ≈16.4K (r=104) | 160.06 · 114.8 ms · 22.60 | **161.96** (161.57–163.94) · **110.4 ms** · **22.23** | **+1.2%** · −0.37 ms/step |
+| ≈32.9K (r=200) | 154.51 · 182.5 ms · 22.57 | **158.83** (154.30–160.87) · **177.3 ms** · **21.85** | **+2.8%** · −0.72 ms/step |
+| 冷 ~512 (`cached=0`) | 87.2 ms | **81.5 ms**（min 80.2 ms） | **−6.5%** · −5.7 ms |
+
+**双前缀并发**（`bench_dual.py`，router `:8021`，`prompt_repeat=11`，`max_tokens=256`，`repeats=5 --strict`）：
+
+| 并发 | Round-3 终态（agg · TTFT） | Round-3.1 最佳 | **Round-5 `mhc_a3 + qb8`（agg · stream · TTFT）** | vs Round-3 |
+|---:|---:|---:|---:|:---|
+| 2 | 320.5 · 86.0 ms | 325.7 | **326.1 · 175.4 · 84.9 ms** | **+1.7%** |
+| 4 | 561.5 · 85.4 ms | 567.8 | **591.2 · 156.4 · 73.1 ms** | **+5.3%** · TTFT −12.3 ms |
+| 8 | 1,046.3 · 112.2 ms | 1,046.3 | **1,085.7 · 147.4 · 116.7 ms** | **+3.8%** |
+| 16 | 1,731.8 · 150.9 ms | 1,771.2 | **1,871.5 · 129.2 · 161.5 ms** | **+8.1%**（+5.7% vs EXP-8b） |
+| 32 | 2,965.7 · 234.8 ms | 2,987.5 | **3,178.4 · 111.0 · 231.8 ms** | **+7.2%**（+6.4% vs EXP-8b） |
+| 64 | 4,701.1 · 381.2 ms | 4,772.0（`340.8 ms`） | **5,005.6 · 88.8 · 296.5 ms** | **+6.5%** · TTFT −84.7 ms（+4.9% vs R3.1） |
+
+> 注：Round-5 为可选项，默认部署仍为 Round-3 / Round-3.1 配置；以上为其开启后的实测读数，开启方式见 [`README.md`](scripts/patches/optional/round5-a3-decode-kernels/README.md)。
 
 ### 2 节点无量化（BF16，2×16 die，TP8 × DP4 / EP32）
 
