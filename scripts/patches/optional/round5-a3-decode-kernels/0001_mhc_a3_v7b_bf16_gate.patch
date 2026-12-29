@@ -1,0 +1,598 @@
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -16,7 +16,10 @@
+ from itertools import islice
+ from typing import Any
+ 
++import os
+ import torch
++import torch_npu
++from vllm.utils.torch_utils import direct_register_custom_op
+ import vllm.envs as envs
+ from torch import nn
+ from transformers import PretrainedConfig
+@@ -249,6 +252,13 @@
+             prefix=f"{prefix}.gate",
+             return_bias=False,
+         )
++        if (
++            os.environ.get("DSV41_OPT_MHC", "0") == "1"
++            and os.environ.get("DSV41_OPT_MHC_FUSE_GATE", "1") == "1"
++            and self.n_routed_experts == 384
++            and config.hidden_size == 5120
++        ):
++            self.gate.skip_weight_nz_conversion = True
+ 
+         # Load balancing settings.
+         eplb_config = parallel_config.eplb_config
+@@ -336,6 +346,7 @@
+         hidden_states: torch.Tensor,
+         input_ids: torch.Tensor | None = None,
+         already_sequence_parallel: bool = False,
++        precomputed_router_logits: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         num_tokens, hidden_dim = hidden_states.shape
+         hidden_states = hidden_states.view(-1, hidden_dim)
+@@ -347,7 +358,10 @@
+             hidden_states = sp_shard(hidden_states)
+ 
+         # An internal router applies the gate inside the MoE runner.
+-        router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
++        if precomputed_router_logits is not None:
++            router_logits = precomputed_router_logits
++        else:
++            router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
+         fused_moe_out = self.experts(
+             hidden_states=hidden_states,
+             router_logits=router_logits,
+@@ -980,6 +994,269 @@
+         torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
+ 
+ 
++
++# --- A3 mhc_a3: Dynamo-safe custom ops for fused HcPost + HcPre + RmsNorm (+ Router Gate) ---
++_MHC_OPT_STATE = {"loaded": False, "failed": False, "markers": set(), "pending": set()}
++
++
++def _mhc_marker(msg: str) -> None:
++    if msg in _MHC_OPT_STATE["markers"]:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            _MHC_OPT_STATE["pending"].add(msg)
++            return
++    except Exception:
++        pass
++    _MHC_OPT_STATE["markers"].add(msg)
++    try:
++        logp = os.environ.get("DSV41_OPT_MARKERS_LOG", "logs/dsv41_opt_markers.log")
++        with open(logp, "a", encoding="utf-8") as fh:
++            fh.write(msg + "\n")
++    except OSError:
++        pass
++
++
++def _mhc_flush_markers() -> None:
++    if not _MHC_OPT_STATE["pending"]:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return
++    except Exception:
++        return
++    items = list(_MHC_OPT_STATE["pending"])
++    _MHC_OPT_STATE["pending"].clear()
++    for m in sorted(items):
++        _mhc_marker(m)
++
++
++def _mhc_opt_enabled() -> bool:
++    return os.environ.get("DSV41_OPT_MHC", "0") == "1"
++
++
++def _mhc_max_m() -> int:
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_gate_enabled() -> bool:
++    return os.environ.get("DSV41_OPT_MHC_FUSE_GATE", "1") == "1"
++
++
++def _mhc_gate_max_m() -> int:
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_GATE_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_ensure_loaded() -> bool:
++    st = _MHC_OPT_STATE
++    if st["loaded"] or st["failed"]:
++        return st["loaded"]
++    cands = []
++    env_so = os.environ.get("DSV41_OPT_MHC_SO")
++    if env_so:
++        cands.append(env_so)
++    cands.append("state/a3-decode-kernels/mhc_a3/mhc_a3.so")
++    last_exc = None
++    for cand in cands:
++        try:
++            torch.ops.load_library(cand)
++            st["loaded"] = True
++            break
++        except Exception as exc:
++            last_exc = exc
++    if not st["loaded"]:
++        st["failed"] = True
++        _mhc_marker(f"mhc_fallback:load_failed:{type(last_exc).__name__}")
++    else:
++        _mhc_marker("mhc_lib_loaded")
++    return st["loaded"]
++
++
++def _dsv41_mhc_step_impl(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    _mhc_flush_markers()
++    n = x.shape[0]
++    if (
++        _mhc_opt_enabled()
++        and 1 <= n <= _mhc_max_m()
++        and x.ndim == 2
++        and x.shape[1] == 5120
++        and residual.shape == (n, 4, 5120)
++        and x.dtype == torch.bfloat16
++        and residual.dtype == torch.bfloat16
++        and norm_weight.dtype == torch.bfloat16
++        and hc_sinkhorn_iters == 20
++        and _mhc_ensure_loaded()
++        and x.is_contiguous()
++        and residual.is_contiguous()
++        and pre.is_contiguous()
++        and post.is_contiguous()
++        and comb.is_contiguous()
++        and hc_fn.is_contiguous()
++        and hc_scale.is_contiguous()
++        and hc_base.is_contiguous()
++        and norm_weight.is_contiguous()
++    ):
++        out = torch.ops.lxr_mhc910_exact.forward(
++            x, residual, pre, post, comb, hc_fn, hc_scale, hc_base,
++            norm_weight, norm_eps, hc_eps, hc_sinkhorn_iters, 204,
++        )
++        _mhc_marker(f"mhc_fused_applied M={n}")
++        return out[0], out[1], out[2], out[3], out[4]
++
++    nr = torch.ops._C_ascend.npu_hc_post(
++        x.unsqueeze(0), residual.unsqueeze(0), post.unsqueeze(0), comb.unsqueeze(0)
++    ).squeeze(0)
++    y0, np_, nc_, na_ = torch.ops._C_ascend.npu_hc_pre_v3(
++        nr, hc_fn, hc_scale, hc_base, pre,
++        hc_mult=4, hc_sinkhorn_iters=hc_sinkhorn_iters, norm_eps=norm_eps, hc_eps=hc_eps,
++    )
++    y = torch_npu.npu_rms_norm(y0, norm_weight, epsilon=norm_eps)[0]
++    return nr, y, np_, nc_, na_
++
++
++def _dsv41_mhc_step_fake(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    return (
++        torch.empty_like(residual),
++        torch.empty_like(x),
++        torch.empty_like(post),
++        torch.empty_like(comb),
++        torch.empty_like(pre),
++    )
++
++
++def _dsv41_mhc_gate_step_impl(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    gate_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    _mhc_flush_markers()
++    n = x.shape[0]
++    if (
++        _mhc_opt_enabled()
++        and _mhc_gate_enabled()
++        and 1 <= n <= _mhc_gate_max_m()
++        and x.ndim == 2
++        and x.shape[1] == 5120
++        and residual.shape == (n, 4, 5120)
++        and tuple(gate_weight.shape) == (384, 5120)
++        and x.dtype == torch.bfloat16
++        and residual.dtype == torch.bfloat16
++        and norm_weight.dtype == torch.bfloat16
++        and gate_weight.dtype == torch.bfloat16
++        and hc_sinkhorn_iters == 20
++        and _mhc_ensure_loaded()
++        and hasattr(torch.ops.lxr_mhc910_exact, "forward_gate")
++        and x.is_contiguous()
++        and residual.is_contiguous()
++        and pre.is_contiguous()
++        and post.is_contiguous()
++        and comb.is_contiguous()
++        and hc_fn.is_contiguous()
++        and hc_scale.is_contiguous()
++        and hc_base.is_contiguous()
++        and norm_weight.is_contiguous()
++        and gate_weight.is_contiguous()
++        and torch_npu.get_npu_format(gate_weight) == 2
++    ):
++        out = torch.ops.lxr_mhc910_exact.forward_gate(
++            x, residual, pre, post, comb, hc_fn, hc_scale, hc_base,
++            norm_weight, gate_weight, norm_eps, hc_eps, hc_sinkhorn_iters, 204,
++        )
++        _mhc_marker(f"mhc_fused_gate_applied M={n}")
++        return out[0], out[1], out[2], out[3], out[4], out[5]
++
++    nr, y, np_, nc_, na_ = _dsv41_mhc_step_impl(
++        x, residual, pre, post, comb, hc_fn, hc_scale, hc_base,
++        norm_weight, norm_eps, hc_eps, hc_sinkhorn_iters,
++    )
++    logits = torch.mm(y, gate_weight.t(), out_dtype=torch.float32)
++    return nr, y, logits, np_, nc_, na_
++
++
++def _dsv41_mhc_gate_step_fake(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    gate_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    return (
++        torch.empty_like(residual),
++        torch.empty_like(x),
++        torch.empty((x.shape[0], gate_weight.shape[0]), dtype=torch.float32, device=x.device),
++        torch.empty_like(post),
++        torch.empty_like(comb),
++        torch.empty_like(pre),
++    )
++
++
++direct_register_custom_op(
++    op_name="dsv41_mhc_step",
++    op_func=_dsv41_mhc_step_impl,
++    mutates_args=[],
++    fake_impl=_dsv41_mhc_step_fake,
++    dispatch_key="PrivateUse1",
++)
++
++direct_register_custom_op(
++    op_name="dsv41_mhc_gate_step",
++    op_func=_dsv41_mhc_gate_step_impl,
++    mutates_args=[],
++    fake_impl=_dsv41_mhc_gate_step_fake,
++    dispatch_key="PrivateUse1",
++)
++
++
+ class DeepseekV41DecoderLayer(nn.Module):
+     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
+ 
+@@ -1096,46 +1373,114 @@
+         x = self.input_layernorm(x)
+         self.self_attn.write_kv(x)
+ 
+-    def forward(
++    def _can_use_mhc_static(self) -> bool:
++        return (
++            _mhc_opt_enabled()
++            and self.hidden_size == 5120
++            and self.hc_mult == 4
++            and self.hc_sinkhorn_iters == 20
++        )
++
++    def _can_use_mhc_gate_static(self) -> bool:
++        if not (self._can_use_mhc_static() and _mhc_gate_enabled()):
++            return False
++        if not isinstance(self.mlp, DeepseekV41MoE):
++            return False
++        gate = self.mlp.gate
++        return (
++            not hasattr(gate, "weight_fp32")
++            and gate.weight.dtype == torch.bfloat16
++            and getattr(gate, "out_dtype", None) == torch.float32
++            and gate.bias is None
++            and tuple(gate.weight.shape) == (384, 5120)
++        )
++
++    def _forward_core(
+         self,
+         positions,
+         hidden_states,
+         pre_mix,
+         llama_4_scaling=None,
+         input_ids=None,
++        prefused_attn=None,
++        defer_final_post=False,
+     ):
+         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
+         residual = hidden_states
+-        x, attn_post, attn_comb, attn_pre = self.hc_pre(
+-            hidden_states,
+-            self.hc_attn_fn,
+-            self.hc_attn_scale,
+-            self.hc_attn_base,
+-            pre_mix,
+-        )
+-        x = self.input_layernorm(x)
++        if prefused_attn is not None:
++            x, attn_post, attn_comb, attn_pre = prefused_attn
++        else:
++            x, attn_post, attn_comb, attn_pre = self.hc_pre(
++                hidden_states,
++                self.hc_attn_fn,
++                self.hc_attn_scale,
++                self.hc_attn_base,
++                pre_mix,
++            )
++            x = self.input_layernorm(x)
+         if use_sequence_parallel:
+             x = sp_all_gather(x)[: positions.shape[0]]
+         x = self.self_attn(positions, x, llama_4_scaling)
+         if use_sequence_parallel:
+             x = sp_reduce_scatter(x)
+-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+ 
+-        residual = hidden_states
+-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+-            hidden_states,
+-            self.hc_ffn_fn,
+-            self.hc_ffn_scale,
+-            self.hc_ffn_base,
+-            attn_pre,
+-        )
+-        x = self.post_attention_layernorm(x)
+-        x = self.mlp(
+-            x,
+-            input_ids=input_ids,
+-            already_sequence_parallel=use_sequence_parallel,
+-        )
++        precomputed_logits = None
++        if self._can_use_mhc_gate_static():
++            residual, x, precomputed_logits, ffn_post, ffn_comb, ffn_pre = torch.ops.vllm.dsv41_mhc_gate_step(
++                x, residual, attn_pre, attn_post, attn_comb,
++                self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
++                self.post_attention_layernorm.weight, self.mlp.gate.weight,
++                float(self.norm_eps), float(self.hc_eps), int(self.hc_sinkhorn_iters),
++            )
++        elif self._can_use_mhc_static():
++            residual, x, ffn_post, ffn_comb, ffn_pre = torch.ops.vllm.dsv41_mhc_step(
++                x, residual, attn_pre, attn_post, attn_comb,
++                self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
++                self.post_attention_layernorm.weight,
++                float(self.norm_eps), float(self.hc_eps), int(self.hc_sinkhorn_iters),
++            )
++        else:
++            hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
++            residual = hidden_states
++            x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
++                hidden_states,
++                self.hc_ffn_fn,
++                self.hc_ffn_scale,
++                self.hc_ffn_base,
++                attn_pre,
++            )
++            x = self.post_attention_layernorm(x)
++
++        if precomputed_logits is not None:
++            x = self.mlp(
++                x,
++                input_ids=input_ids,
++                already_sequence_parallel=use_sequence_parallel,
++                precomputed_router_logits=precomputed_logits,
++            )
++        else:
++            x = self.mlp(
++                x,
++                input_ids=input_ids,
++                already_sequence_parallel=use_sequence_parallel,
++            )
++
++        if defer_final_post:
++            return None, ffn_pre, (self, x, residual, ffn_post, ffn_comb)
+         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
++        return hidden_states, ffn_pre, None
++
++    def forward(
++        self,
++        positions,
++        hidden_states,
++        pre_mix,
++        llama_4_scaling=None,
++        input_ids=None,
++    ):
++        hidden_states, ffn_pre, _ = self._forward_core(
++            positions, hidden_states, pre_mix, llama_4_scaling=llama_4_scaling, input_ids=input_ids
++        )
+         return hidden_states, ffn_pre
+ 
+ 
+@@ -1967,9 +2312,15 @@
+             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
+             pre_mix[:, 0] = 1.0
+         last_layer = None
++        deferred_post = None
++        use_mhc_defer = _mhc_opt_enabled()
+         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
+         for layer in islice(self.layers, self.start_layer, self.end_layer):
+             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
++                if deferred_post is not None:
++                    _pl, _px, _pr, _pp, _pc = deferred_post
++                    hidden_states = _pl.hc_post(_px, _pr, _pp, _pc)
++                    deferred_post = None
+                 assert self.decoder_replay_layer_name is not None
+                 num_late_aux = sum(
+                     self.decoder_replay_start <= layer_idx < self.end_layer
+@@ -1988,6 +2339,20 @@
+                 last_layer = self.layers[self.end_layer - 1]
+                 break
+             last_layer = layer
++            prefused_attn = None
++            if deferred_post is not None:
++                _pl, _px, _pr, _pp, _pc = deferred_post
++                deferred_post = None
++                if layer.engram is None and layer._can_use_mhc_static():
++                    hidden_states, _ax, _ap, _ac, _aa = torch.ops.vllm.dsv41_mhc_step(
++                        _px, _pr, pre_mix, _pp, _pc,
++                        layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
++                        layer.input_layernorm.weight,
++                        float(layer.norm_eps), float(layer.hc_eps), int(layer.hc_sinkhorn_iters),
++                    )
++                    prefused_attn = (_ax, _ap, _ac, _aa)
++                else:
++                    hidden_states = _pl.hc_post(_px, _pr, _pp, _pc)
+             # Checkpoint IDs are zero-based. Capture the residual entering
+             # the selected layer, before its Engram and attention updates.
+             if layer.layer_idx in self.aux_hidden_state_layers:
+@@ -2022,7 +2387,14 @@
+                     active_mask,
+                     self.engram_rotation if self.engram_rotated else None,
+                 )
+-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
++            hidden_states, pre_mix, deferred_post = layer._forward_core(
++                positions, hidden_states, pre_mix, None, input_ids=input_ids,
++                prefused_attn=prefused_attn, defer_final_post=use_mhc_defer,
++            )
++        if deferred_post is not None:
++            _pl, _px, _pr, _pp, _pc = deferred_post
++            hidden_states = _pl.hc_post(_px, _pr, _pp, _pc)
++            deferred_post = None
+         if not pp_group.is_last_rank:
+             if use_sequence_parallel:
+                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+--- a/vllm_ascend/models/deepseek_v41/dspark.py
++++ b/vllm_ascend/models/deepseek_v41/dspark.py
+@@ -49,6 +49,7 @@
+     AscendDeepseekV41SWACache,
+     DeepseekV41Attention,
+     DeepseekV41DecoderLayer,
++    _mhc_opt_enabled,
+     DeepseekV41LayerRole,
+     DeepseekV41SWAAttention,
+ )
+@@ -299,15 +300,37 @@
+         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
+         pre_mix[:, 0] = 1.0
+         last_layer = None
++        deferred_post = None
++        use_mhc_defer = _mhc_opt_enabled()
+         for layer in self.layers.values():
+             last_layer = layer
+-            hidden_states, pre_mix = layer(
++            prefused_attn = None
++            if deferred_post is not None:
++                _pl, _px, _pr, _pp, _pc = deferred_post
++                deferred_post = None
++                if layer._can_use_mhc_static():
++                    hidden_states, _ax, _ap, _ac, _aa = torch.ops.vllm.dsv41_mhc_step(
++                        _px, _pr, pre_mix, _pp, _pc,
++                        layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
++                        layer.input_layernorm.weight,
++                        float(layer.norm_eps), float(layer.hc_eps), int(layer.hc_sinkhorn_iters),
++                    )
++                    prefused_attn = (_ax, _ap, _ac, _aa)
++                else:
++                    hidden_states = _pl.hc_post(_px, _pr, _pp, _pc)
++            hidden_states, pre_mix, deferred_post = layer._forward_core(
+                 positions,
+                 hidden_states,
+                 pre_mix,
+                 llama_4_scaling=None,
+                 input_ids=input_ids,
++                prefused_attn=prefused_attn,
++                defer_final_post=use_mhc_defer,
+             )
++        if deferred_post is not None:
++            _pl, _px, _pr, _pp, _pc = deferred_post
++            hidden_states = _pl.hc_post(_px, _pr, _pp, _pc)
++            deferred_post = None
+         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
+         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+         if self.use_sequence_parallel_moe:
+--- a/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -519,11 +519,28 @@
+         gate_out = gate(router_input)
+         return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+ 
++    def _has_precomputed_router_logits(
++        self,
++        hidden_states: torch.Tensor,
++        router_logits: torch.Tensor,
++    ) -> bool:
++        gate = self.gate
++        return (
++            gate is not None
++            and router_logits is not hidden_states
++            and router_logits.dtype == torch.float32
++            and router_logits.ndim == 2
++            and router_logits.shape[0] == hidden_states.shape[0]
++            and router_logits.shape[1] == gate.weight.shape[0]
++        )
++
+     def _compute_router_logits(
+         self,
+         hidden_states: torch.Tensor,
+         router_logits: torch.Tensor,
+     ) -> torch.Tensor:
++        if self._has_precomputed_router_logits(hidden_states, router_logits):
++            return router_logits
+         """Compute router logits without extending a fresh FP32 cast's lifetime.
+ 
+         The FP32 activation stays local to this helper and becomes releasable
+@@ -570,7 +587,7 @@
+         # The milestones are consumed only by the shared-expert side stream,
+         # which runs only when multistream overlap is enabled; skip the record
+         # (notably slow host-side) when it is off.
+-        if self.is_internal_router:
++        if self.is_internal_router and not self._has_precomputed_router_logits(shared_hidden_states, router_logits):
+             router_input = self._prepare_router_input(shared_hidden_states, router_logits)
+             # Release shared Vector/AIV preparation only after the router input
+             # Cast. It then overlaps the Cube-heavy gate matmul instead of

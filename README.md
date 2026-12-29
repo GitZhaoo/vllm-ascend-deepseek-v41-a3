@@ -114,7 +114,9 @@ curl --noproxy '*' -fs http://127.0.0.1:18125/router/health
 
 可选增强：DispatchV2 OPP 覆盖层：`bash scripts/build_dispatch_v2_fix.sh`（运行中即可做，约 40s，`serve.sh` 会自动接管
 `state/opp-dispatch-v2-fix/`）；Round-4 可选小幅优化（eager 单流 QKV + TTFT CPU 快路径子集）见
-[`scripts/patches/optional/round4-eager-ttft/`](scripts/patches/optional/round4-eager-ttft/README.md)。
+[`scripts/patches/optional/round4-eager-ttft/`](scripts/patches/optional/round4-eager-ttft/README.md)；
+Round-5 可选融合解码算子（`mhc_a3` V7b BF16-Gate + `qb8`，opt-in，`c=64` 实测 **5,005.6 tok/s**、单流 2K **182.85 tok/s**）见
+[`scripts/patches/optional/round5-a3-decode-kernels/`](scripts/patches/optional/round5-a3-decode-kernels/README.md)。
 托管与停止：`bash scripts/watchdog.sh start`（生产推荐，= `make watchdog-start`）、
 `STOP=1 bash scripts/serve.sh`（只停本部署 tag 的进程，= `make stop`）。
 
@@ -141,13 +143,14 @@ HDK 兼容库、OPP 覆盖层与完整回滚矩阵见[部署指南](docs/deploym
 | [offline-deployment.md](docs/offline-deployment.md) | 离线 / 旧 glibc 宿主的 docker 运行时（含 v0.34 镜像切法） |
 | [architecture.md](docs/architecture.md) | 进程与端口拓扑、请求链路、prefix router、KV 池、显存布局 |
 | [performance-changelog.md](docs/performance-changelog.md) | 每个版本 / 优化改了什么、拿到多少、如何复现 |
+| [optimization-2026-12-29-a3-decode-kernels.md](docs/optimization-2026-12-29-a3-decode-kernels.md) | Round-5 可选融合解码算子 `mhc_a3` (V7b BF16-Gate) + `qb8` 设计与实测 |
 | [patches.md](docs/patches.md) | v0.34 补丁序列、gate 固化、自研 A3 算子与 OPP 覆盖层 |
 | [troubleshooting.md](docs/troubleshooting.md) | 症状 → 原因 → 修复（启动 / 运行 / 显存 / 清理） |
 | [api.md](docs/api.md) | OpenAI 兼容接口、SDK 示例、reasoning 字段、工具调用 |
 
 ## 后续优化方向
 
-- **融合 `HcPre` 与后续 `RMSNorm`**：减少解码中的中间张量读写。
+- **融合 `HcPre` 与后续 `RMSNorm`**：已在可选 Round-5 `mhc_a3`（V7b BF16-Gate，融合 `HcPost + HcPre + RmsNorm + Router Gate`）中实现并验证，详见[`docs/optimization-2026-12-29-a3-decode-kernels.md`](docs/optimization-2026-12-29-a3-decode-kernels.md)（默认 opt-in）。
 - **探索 INT8 序列并行通信**：仅对可直接消费量化输入的注意力路径传输 INT8 激活与量化尺度，其他路径保留原实现。
 - **探索 DSpark 分片采样**：优先验证贪心解码路径，减少全词表 logits 的跨卡传输。
 

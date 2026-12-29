@@ -1,7 +1,7 @@
 # 补丁与自研 A3 算子
 
 本仓库只保留 **v0.34.0rc1 栈实际执行**的补丁：`vllm` 侧 5 个、`vllm-ascend` 侧 10 个
-（其中 2 个可选不在默认序列）、`torch_npu` 侧 1 个，加上 1 组可选 Round-4 补丁、2 个 AscendC 算子头文件与 1 个 OPP 覆盖层构建脚本。
+（其中 2 个可选不在默认序列）、`torch_npu` 侧 1 个，加上 2 组可选补丁（Round-4 / Round-5）、2 个默认可选 AscendC 算子头文件与 1 个 OPP 覆盖层构建脚本。
 
 ```
 scripts/patches/
@@ -30,7 +30,8 @@ scripts/patches/
 │   ├── 0001-static-kernel-opp-env.patch
 │   └── series.conf
 └── optional/
-    └── round4-eager-ttft/                       # 可选 opt-in（0009 + ttft 子集）
+    ├── round4-eager-ttft/                       # 可选 opt-in（0009 + ttft 子集）
+    └── round5-a3-decode-kernels/                # 可选 opt-in（mhc_a3 + qb8 融合算子与补丁）
 ```
 
 基线：`vllm-ascend v0.34.0rc1`（`f76408c`）与 `vllm 0.34.0`（v0.34.0rc1-a3 镜像自带）。
@@ -189,6 +190,15 @@ interleave partial RoPE 舍入契约。gate：`VLLM_ASCEND_V41_FUSE_KV_ROPE_SCAT
 包含 `0009-dsa-v41-eager-single-stream-qkv.patch`（eager prefill 期单流 QKV 投影）与 `ttft-cpu-opt-subset.patch`
 （`validate_token_ids` `np.frombuffer` 快路径 + `DecodeStream` 32 token 尾窗口）。实测长上下文与高并发呈小幅净正向，
 详见同目录 [`README.md`](../scripts/patches/optional/round4-eager-ttft/README.md)。
+
+### 可选 Round-5 融合解码算子（`scripts/patches/optional/round5-a3-decode-kernels/`，默认不进 `series.conf`）
+
+从上游 `CJYLZS/vllm-ascend-deepseek-v41-a2` 移植并适配至 Ascend 910C（A3，`dav-2201`）W8A8 的两组 opt-in AscendC 融合解码算子：
+
+- **`mhc_a3/` + `0001_mhc_a3_v7b_bf16_gate.patch`**：融合 `HcPost + HcPre + RmsNorm + Router Gate`（`normalize<false>`，跳过 A3 MegaMoE 不需要的 `DynamicQuant`），通过 Dynamo `direct_register_custom_op` 叶子算子接入 target 43 层（跳过 Engram 层 1/14）与 3 层 DSpark MTP，保持 `gate.skip_weight_nz_conversion=True`（+0 MiB HBM）。
+- **`qkv_a3/` + `0002_qb8_fused_query_rope.patch`**：融合 `Q_B` W8A8 量化矩阵乘 + 部分 RoPE（`mode=6`，上限扩至 `M<=192` 覆盖全部 15 个 6N decode 桶），在 `profile_run` 预打包权重（约 +198 MiB/die）并在 `M=6/24/192` 逐 bit 自检。
+
+实测单流 2K **182.85 tok/s（22.16 ms/step）**、双前缀并发 `c=64` **5,005.6 tok/s / TTFT 296.5 ms**（`+6.5%` / `−84.7 ms` vs Round-3），详见 [`README.md`](../scripts/patches/optional/round5-a3-decode-kernels/README.md) 与 [`docs/optimization-2026-12-29-a3-decode-kernels.md`](optimization-2026-12-29-a3-decode-kernels.md)。
 
 ---
 

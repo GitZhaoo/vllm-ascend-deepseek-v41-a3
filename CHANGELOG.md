@@ -4,6 +4,26 @@ All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## [1.5.0] — 2026-12-29
+
+### Added
+
+- **可选 Round-5 A3 融合解码算子（`scripts/patches/optional/round5-a3-decode-kernels/`，默认 opt-in）**：
+  - **`mhc_a3`（V7b BF16-Gate）**：移植并定制融合 `HcPost + HcPre + RmsNorm + Router Gate` AscendC 算子
+    （`normalize<false>`，跳过 A3 MegaMoE 不需要的 `DynamicQuant`），通过 Dynamo `direct_register_custom_op`
+    叶子算子接入 target 43 层（跳过 Engram 层 1/14）与 DSpark 3 层 MTP，并在 `fused_moe.py` 透传预计算 FP32
+    `router_logits`（保持 `gate.skip_weight_nz_conversion=True`，+0 MiB HBM）。
+  - **`qb8`（融合 `Q_B` W8A8 + partial RoPE）**：`mode=6`（`Parts=2`, 16-AIC），将 `binding.cpp` 上限扩至
+    `M<=192` 覆盖 A3 全部 15 个 6N decode 桶；`profile_run` 预打包权重（约 +198 MiB/die）并在 `M=6/24/192`
+    执行逐 bit 自检。
+  - 实机 16/16 rank 验证（0 fallback / 0 error / 0 Traceback、`temp=0` 指纹 `532ff64864919509` 逐字节一致）：
+    单流 2K **182.85 tok/s（22.16 ms/step）**、8K **179.86**、16K **161.96**、32K **158.83**、冷 ~512 TTFT **81.5 ms**；
+    双前缀并发 `c=16` **1,871.5**（`+8.1%`）、`c=32` **3,178.4**（`+7.2%`）、`c=64` **5,005.6 tok/s / TTFT 296.5 ms**
+    （`+6.5%` / `−84.7 ms` vs Round-3）。
+  - 通过 `DSV41_OPT_MHC=1` / `DSV41_OPT_QB8=1` 按需开启；默认不修改 `series.conf` 与 `config/dsv41-1214.env`。
+- **文档**：新增 [`docs/optimization-2026-12-29-a3-decode-kernels.md`](docs/optimization-2026-12-29-a3-decode-kernels.md)，
+  同步更新 `README.md`、`docs/patches.md` 与 `docs/performance-changelog.md`。
+
 ## [1.4.0] — 2026-12-24
 
 ### Added

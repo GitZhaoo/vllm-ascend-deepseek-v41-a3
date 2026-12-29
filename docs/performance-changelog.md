@@ -347,3 +347,37 @@ python3 scripts/bench_stream.py --base-url http://127.0.0.1:18125 --prompt-repea
 python3 scripts/bench_dual.py --base-url http://127.0.0.1:18125 --prompt-repeat 11 --max-tokens 256 --concurrency 32,64 --repeats 5 --strict
 ```
 
+
+---
+
+## 17. 可选 Round-5：A3 融合解码算子 `mhc_a3` (V7b BF16-Gate) + `qb8`（2026-12-29，opt-in）
+
+**改了什么**：从上游 `CJYLZS/vllm-ascend-deepseek-v41-a2`（`5b456fe..cc0ef83`）移植并适配两组 AscendC 融合解码算子，归档于 [`scripts/patches/optional/round5-a3-decode-kernels/`](../scripts/patches/optional/round5-a3-decode-kernels/README.md)（默认不进入 `series.conf`，通过 `DSV41_OPT_MHC=1` / `DSV41_OPT_QB8=1` 按需开启）：
+
+- `mhc_a3`：V7b 融合 `HcPost + HcPre + RmsNorm` + 定制无冗余量化 `forward_gate`（`normalize<false>`，BF16 输出直供 MegaMoE），经 Dynamo `direct_register_custom_op` 接入 43L target + 3L DSpark MTP；
+- `qb8`：融合 `Q_B` W8A8 量化矩阵乘 + 部分 RoPE（`mode=6`, `Parts=2`），`M<=192` 覆盖全部 15 个 6N decode 桶，并在 `M=6/24/192` 逐 bit 自检。
+
+**正确性与显存**：16/16 rank 命中且 0 fallback / 0 error / 0 Traceback；`smoke_test` `[PASS]`；`temp=0` 指纹 `532ff64864919509` 逐字节一致；稳态 HBM `61,990 / 65,536 MB`（`c=64 --strict` 峰值 `64,725 MB`，0 OOM）。
+
+**单流实测**（`bench_stream.py`, `:8022`, `max_tokens=256`, `warmup=1`, `repeats=3`, `spec-k=5`）：
+
+| 档位 | Round-3 基线 (`tok/s · TTFT · ms/step`) | **Round-5 (`mhc_a3 + qb8`)** | 对比 Round-3 |
+|---:|---:|---:|:---|
+| ≈2.0K (`r=13`) | 178.20 · 72.4 ms · 22.62 ms | **182.85 · 70.4 ms · 22.16 ms** | **+2.6% (`−0.46 ms/step`)** |
+| ≈8.2K (`r=52`) | 175.53 · 81.7 ms · 22.59 ms | **179.86 · 84.2 ms · 22.15 ms** | **+2.5% (`−0.44 ms/step`)** |
+| ≈16.4K (`r=104`) | 160.06 · 114.8 ms · 22.60 ms | **161.96 · 110.4 ms · 22.23 ms** | **+1.2% (`−0.37 ms/step`)** |
+| ≈32.9K (`r=200`) | 154.51 · 182.5 ms · 22.57 ms | **158.83 · 177.3 ms · 21.85 ms** | **+2.8% (`−0.72 ms/step`)** |
+| 冷 ~512 (`cached=0`) | 87.2 ms | **81.5 ms** (min 80.2 ms) | **−6.5% (`−5.7 ms`)** |
+
+**双前缀并发**（`bench_dual.py`, `:8021`, `prompt_repeat=11`, `max_tokens=256`, `repeats=5 --strict`）：
+
+| 并发 | Round-3 基线 (`agg · TTFT`) | Round-3.1 最佳 | **Round-5 (`agg · stream · TTFT`)** | 对比 Round-3 |
+|---:|---:|---:|---:|:---|
+| 2 | 320.5 · 86.0 ms | 325.7 | **326.1 · 175.4 · 84.9 ms** | **+1.7%** |
+| 4 | 561.5 · 85.4 ms | 567.8 | **591.2 · 156.4 · 73.1 ms** | **+5.3% (`−12.3 ms`)** |
+| 8 | 1,046.3 · 112.2 ms | 1,046.3 | **1,085.7 · 147.4 · 116.7 ms** | **+3.8%** |
+| 16 | 1,731.8 · 150.9 ms | 1,771.2 | **1,871.5 · 129.2 · 161.5 ms** | **+8.1%** |
+| 32 | 2,965.7 · 234.8 ms | 2,987.5 | **3,178.4 · 111.0 · 231.8 ms** | **+7.2%** |
+| 64 | 4,701.1 · 381.2 ms | 4,772.0 (`340.8 ms`) | **5,005.6 · 88.8 · 296.5 ms** | **+6.5% (`−84.7 ms`)** |
+
+完整设计与分析见 [docs/optimization-2026-12-29-a3-decode-kernels.md](optimization-2026-12-29-a3-decode-kernels.md)。

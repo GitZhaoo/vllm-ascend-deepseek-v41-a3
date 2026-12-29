@@ -1,0 +1,271 @@
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -13,6 +13,7 @@
+ from typing import Any
+ 
+ import torch
++import torch_npu
+ import torch.nn.functional as F
+ from torch import nn
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+@@ -116,6 +117,214 @@
+ 
+ V41_METADATA_BUFFER_SIZE = 1024
+ 
++# --- A3 qb8: fused Q_B W8A8 quant-matmul + partial RoPE (AscendC qb8, mode 6,
++# 1<=M<=192 covering all 15 A3 6N decode buckets). Env-gated by DSV41_OPT_QB8=1.
++_OPT_NOTES: set[str] = set()
++_QB8_APPLIED_PENDING: set[int] = set()
++
++
++def _opt_note(key: str) -> None:
++    if key in _OPT_NOTES:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return
++    except Exception:
++        pass
++    _OPT_NOTES.add(key)
++    try:
++        logp = _os.environ.get("DSV41_OPT_MARKERS_LOG", "logs/dsv41_opt_markers.log")
++        with open(logp, "a", encoding="utf-8") as fh:
++            fh.write(f"{key}\n")
++    except Exception:
++        pass
++
++
++def _opt_state(owner) -> dict:
++    state = owner.__dict__.get("_dsv41_opt_state")
++    if state is None:
++        state = {}
++        owner.__dict__["_dsv41_opt_state"] = state
++    return state
++
++
++_DSV41_OPT_QB8 = _os.environ.get("DSV41_OPT_QB8", "0") == "1"
++try:
++    _DSV41_OPT_QB8_MODE = int(_os.environ.get("DSV41_OPT_QB8_MODE", "6"))
++except Exception:
++    _DSV41_OPT_QB8_MODE = 6
++try:
++    _DSV41_OPT_QB8_MAX_M = int(_os.environ.get("DSV41_OPT_QB8_MAX_M", "192"))
++except Exception:
++    _DSV41_OPT_QB8_MAX_M = 192
++_QB8_LIB_TRIED = False
++_QB8_LIB_OK = False
++_QB8_BROKEN = False
++_QB8_LUT = None
++_QB8_SELFCHECKED = False
++
++
++def _qb8_load_lib() -> bool:
++    global _QB8_LIB_TRIED, _QB8_LIB_OK, _QB8_LUT
++    if _QB8_LIB_TRIED:
++        return _QB8_LIB_OK
++    _QB8_LIB_TRIED = True
++    cands = []
++    env_so = _os.environ.get("DSV41_OPT_QB8_SO")
++    if env_so:
++        cands.append(env_so)
++    cands.append("state/a3-decode-kernels/qkv_a3/qkv910.so")
++    loaded = False
++    last_exc = None
++    for cand in cands:
++        try:
++            torch.ops.load_library(cand)
++            loaded = True
++            break
++        except Exception as exc:
++            last_exc = exc
++    if not loaded:
++        _opt_note(f"qb8_fallback:load_{type(last_exc).__name__}")
++        return _QB8_LIB_OK
++    try:
++        idx = torch.arange(64, dtype=torch.int32)
++        flip = (2 * (idx % 2) - 1).float()
++        _QB8_LUT = torch.cat([4 * (idx ^ 1), flip.view(torch.int32)]).npu()
++        _QB8_LIB_OK = True
++        _opt_note("qb8_lib_loaded")
++    except Exception as exc:
++        _opt_note(f"qb8_fallback:lut_{type(exc).__name__}")
++    return _QB8_LIB_OK
++
++
++def _qb8_pack_query(w_nd, ws):
++    kn = torch_npu.npu_format_cast(w_nd, 2) if torch_npu.get_npu_format(w_nd) != 2 else w_nd
++    weights = kn.t().contiguous().view(8, 512, 40, 32)
++    blocks = [a.transpose(1, 2).contiguous().view(8, -1) for a in weights.split((256, 256), dim=1)]
++    return torch.cat(blocks, dim=1).contiguous(), ws
++
++
++def _qb8_selfcheck(attn, packed_w, packed_ws) -> bool:
++    global _QB8_SELFCHECKED, _QB8_BROKEN
++    if _QB8_SELFCHECKED:
++        return not _QB8_BROKEN
++    _QB8_SELFCHECKED = True
++    try:
++        sizes = [(6, "")]
++        if _DSV41_OPT_QB8_MAX_M >= 24:
++            sizes.append((24, "_M24"))
++        if _DSV41_OPT_QB8_MAX_M >= 192:
++            sizes.append((192, "_M192"))
++        lin = attn.wq_b
++        for m, suffix in sizes:
++            g = torch.Generator(device="npu").manual_seed(4242 if m == 6 else 4242 + m)
++            qr = torch.randn((m, 1280), generator=g, device="npu").bfloat16()
++            qi, qs = torch_npu.npu_dynamic_quant(qr)
++            phase = torch.randn((m, 32), generator=g, device="npu").repeat_interleave(2, dim=-1).view(m, 1, 1, 64)
++            cos, sin = phase.cos().contiguous(), phase.sin().contiguous()
++            y = torch_npu.npu_quant_matmul(
++                qi, lin.weight.detach(), lin.weight_scale.detach(),
++                pertoken_scale=qs, output_dtype=torch.bfloat16)
++            yr = y.view(m, 1, 8, 512)
++            torch.ops._C_ascend.inplace_partial_rotary_mul(yr, cos, sin, "interleave", [448, 512])
++            got = torch.ops.lxr_qkv910.query_rope(
++                qi, qs, packed_w, packed_ws, cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
++            ok = bool(torch.equal(got.cpu(), yr.view(m, 8, 512).cpu()))
++            _opt_note(f"qb8_selfcheck_pass{suffix}" if ok else f"qb8_selfcheck_fail{suffix}")
++            if not ok:
++                _QB8_BROKEN = True
++                return False
++        return True
++    except Exception as exc:
++        _opt_note(f"qb8_selfcheck_error:{type(exc).__name__}")
++        _QB8_BROKEN = True
++        return False
++
++
++def _qb8_get_packed(owner, attn):
++    state = _opt_state(owner)
++    if "qb8_packed" in state:
++        return state["qb8_packed"] or None
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return None
++    except Exception:
++        pass
++    packed = False
++    try:
++        if _qb8_load_lib() and not _QB8_BROKEN:
++            lin = attn.wq_b
++            w = lin.weight.detach()
++            ws = lin.weight_scale.detach()
++            if getattr(lin, "bias", None) is not None:
++                _opt_note("qb8_fallback:bias_present")
++            elif w.dtype != torch.int8 or ws.dtype != torch.bfloat16 or ws.numel() != 4096:
++                _opt_note(f"qb8_fallback:dtype_{w.dtype}_{ws.dtype}_{ws.numel()}")
++            else:
++                w_nd = torch_npu.npu_format_cast(w, 2)
++                if tuple(w_nd.shape) == (4096, 1280):
++                    w_nd = w_nd.t().contiguous()
++                if tuple(w_nd.shape) != (1280, 4096):
++                    _opt_note(f"qb8_fallback:wshape{w_nd.shape}")
++                else:
++                    pw, pws = _qb8_pack_query(w_nd.contiguous(), ws.flatten().contiguous())
++                    if _qb8_selfcheck(attn, pw, pws):
++                        packed = (pw, pws)
++                        _opt_note("qb8_packed")
++    except Exception as exc:
++        _opt_note(f"qb8_fallback:pack_{type(exc).__name__}")
++        packed = False
++    state["qb8_packed"] = packed
++    return packed or None
++
++
++def _qb8_note_applied(t: int) -> None:
++    try:
++        capturing = bool(torch.npu.is_current_stream_capturing())
++    except Exception:
++        capturing = False
++    if capturing:
++        _QB8_APPLIED_PENDING.add(t)
++        return
++    for m in sorted(_QB8_APPLIED_PENDING | {t}):
++        _opt_note(f"qb8_applied_M={m}")
++    _QB8_APPLIED_PENDING.clear()
++
++
++def _qb8_apply(owner, attn, qi, qs, cos, sin):
++    global _QB8_BROKEN
++    if not _DSV41_OPT_QB8 or _QB8_BROKEN:
++        return None
++    try:
++        # Ensure eager weight packing happens during profile_run even when M > MAX_M,
++        # so packed weights are cached before ACLGraph capture begins.
++        if "qb8_packed" not in _opt_state(owner):
++            _qb8_get_packed(owner, attn)
++        t = int(qi.size(0)) if qi.dim() >= 1 else 0
++        if not (1 <= t <= _DSV41_OPT_QB8_MAX_M):
++            return None
++        if (cos is None or sin is None or qi.dtype != torch.int8 or qi.size(1) != 1280
++                or cos.dtype != torch.float32 or sin.dtype != torch.float32
++                or cos.dim() < 2 or cos.size(0) < t or cos.size(-1) != 64 or sin.size(-1) != 64
++                or getattr(attn, "nope_head_dim", None) != 448
++                or getattr(attn, "head_dim", None) != 512):
++            _opt_note("qb8_fallback:shape_dtype")
++            return None
++        packed = _qb8_get_packed(owner, attn)
++        if packed is None:
++            return None
++        q = torch.ops.lxr_qkv910.query_rope(
++            qi.contiguous(), qs.contiguous(), packed[0], packed[1],
++            cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
++        q._lx_qb8_marker = (attn, cos, sin)
++        _qb8_note_applied(t)
++        return q
++    except Exception as exc:
++        _QB8_BROKEN = True
++        _opt_note(f"qb8_fallback:apply_{type(exc).__name__}")
++        return None
++
++
+ 
+ @eager_break_during_capture
+ def dsa_v41_forward(
+@@ -442,6 +651,15 @@
+ 
+     @staticmethod
+     def _apply_rotary(attn, value, cos, sin, *, inverse=False):
++        _marker = getattr(value, "_lx_qb8_marker", None)
++        if _marker is not None:
++            try:
++                delattr(value, "_lx_qb8_marker")
++            except Exception:
++                pass
++            if not inverse and _marker[0] is attn and _marker[1] is cos and _marker[2] is sin:
++                _opt_note("qb8_rotary_skipped")
++                return value
+         return DeviceOperator.apply_partial_rotary_inplace(
+             value, cos, sin, start=attn.nope_head_dim, end=attn.head_dim, inverse=inverse
+         )
+@@ -510,9 +728,17 @@
+                 if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                     projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+                     qr = projection.quantize(qr)
+-                    q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
++                    _qq = _qb8_apply(self, attn, qr[0], qr[1], cos, sin)
++                    q = _qq if _qq is not None else projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                 else:
+-                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
++                    _qq = None
++                    if _DSV41_OPT_QB8 and not _QB8_BROKEN:
++                        if "qb8_packed" not in _opt_state(self):
++                            _qb8_get_packed(self, attn)
++                        if 1 <= int(qr.size(0)) <= _DSV41_OPT_QB8_MAX_M:
++                            _qi, _qs = torch_npu.npu_dynamic_quant(qr)
++                            _qq = _qb8_apply(self, attn, _qi, _qs, cos, sin)
++                    q = _qq if _qq is not None else attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+                 kv = self._project_kv(attn, hidden_states, cos, sin)
+             else:
+                 q = qr = None
+@@ -680,7 +906,8 @@
+                 self._apply_rotary(attn, kv, cos, sin)
+                 if not write_cache_on_main:
+                     self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+-        q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
++        _qq = _qb8_apply(self, attn, q_b_quant, q_b_scale, cos, sin)
++        q = _qq if _qq is not None else wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+         main_stream.wait_stream(aux_stream)
+         if write_cache_on_main:
+             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
